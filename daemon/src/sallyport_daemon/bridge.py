@@ -27,6 +27,10 @@ from .scheduling import (
 )
 
 log = logging.getLogger("sallyport.ws")
+# One INFO line per finished tool call: tool, outcome, duration, session label.
+# Never the args or the error text (either can carry page content or a
+# credential) — a code is enough to tell what happened.
+calls_log = logging.getLogger("sallyport.calls")
 
 
 class ExtensionNotConnected(Exception):
@@ -87,6 +91,13 @@ class ToolError(Exception):
         # extension's tool_result body (e.g. select_option's available options).
         # Surfaced by the MCP layer as a compact JSON line under the error.
         self.detail = detail
+
+
+def _log_token(text: object) -> str:
+    """The SDK forwards tool names nobody advertised, so a name is client text
+    (and an error code is the extension's): keep either to one short, plain
+    token before it reaches the log."""
+    return "".join(c if c.isalnum() or c in "_-" else "?" for c in str(text)[:40])
 
 
 class Bridge:
@@ -629,6 +640,7 @@ class Bridge:
                 code=getattr(exc, "code", None),
                 error=str(exc),
                 client_id=client_id,
+                client_label=client_label,
             )
             raise
         self._record_call(
@@ -638,6 +650,7 @@ class Bridge:
             code=None,
             error=None,
             client_id=client_id,
+            client_label=client_label,
         )
         return result
 
@@ -729,6 +742,7 @@ class Bridge:
         code: str | None,
         error: str | None,
         client_id: str | None = None,
+        client_label: str | None = None,
     ) -> None:
         """Append a tool-call OUTCOME to the CALLING CLIENT's diagnostic ring
         (and, on failure, set that client's lastError). Records the tool name,
@@ -737,6 +751,13 @@ class Bridge:
         entry omits the error string; the full (capped) message lives only in
         lastError. Rings are per-client so one busy session cannot evict another
         session's diagnostics — and so nothing needs filtering on the way out."""
+        calls_log.info(
+            "%s %s %dms%s",
+            _log_token(name),
+            "ok" if ok else _log_token(code or "error"),
+            ms,
+            f" [{client_label}]" if client_label else "",
+        )
         entry: dict[str, Any] = {"tool": name, "ok": ok, "ms": ms}
         if not ok and code:
             entry["code"] = code
