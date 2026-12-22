@@ -62,6 +62,17 @@ function constantTimeEq(a: Uint8Array, b: Uint8Array): boolean {
   return acc === 0;
 }
 
+/** How long after a frame ARRIVED its nonce stays in the PERSISTED snapshot (the
+ * in-memory cache keeps the last NONCE_CACHE_SIZE whatever their age).
+ *
+ * The snapshot only has to stop a frame the next worker would otherwise accept,
+ * and the timestamp check refuses any frame older than MAX_CLOCK_SKEW_S: one
+ * stamped as far ahead as is allowed is dead 2 x MAX_CLOCK_SKEW_S after it
+ * arrived. The rest is margin for a wall clock that steps back. Unbounded, the
+ * snapshot fills up on keep-alive pings alone within a day, and rewriting all
+ * 4096 nonces before every call cost about 5 ms (measured; now 0.5). */
+export const REPLAY_PERSIST_MS = 10 * 60 * 1000;
+
 export type ReplayCacheSnapshot = {
   secretId: string;
   nonces: string[];
@@ -79,8 +90,8 @@ export type ReplayCacheStore = {
 export class Signer {
   private key: CryptoKey | null = null;
   private secretBytes: Uint8Array | null = null;
-  private seenNonces: string[] = [];
-  private seenSet = new Set<string>();
+  /** nonce → when it arrived (`Date.now()`), oldest first. */
+  private seen = new Map<string, number>();
   private secretId: string | null = null;
   // Every key/cache operation shares one queue. WebCrypto and session-storage
   // calls yield, so verification alone is not enough: an overlapping unpair
@@ -133,8 +144,9 @@ export class Signer {
     this.key = key;
     this.secretBytes = new Uint8Array(secret); // own copy; caller may reuse its buffer
     this.secretId = secretId;
-    this.seenNonces = restored;
-    this.seenSet = new Set(restored);
+    // Arrival times are not persisted; counting from now only keeps them longer.
+    const now = Date.now();
+    this.seen = new Map(restored.map((nonce) => [nonce, now]));
     if (restored.length === 0) await this.persistReplayCache();
   }
 
@@ -146,8 +158,7 @@ export class Signer {
     this.key = null;
     this.secretBytes = null;
     this.secretId = null;
-    this.seenNonces = [];
-    this.seenSet.clear();
+    this.seen.clear();
     try {
       await this.replayCache?.clear();
     } catch {
@@ -226,7 +237,7 @@ export class Signer {
       throw new Error(`timestamp skew: ${now - env.ts}s`);
     }
 
-    if (this.seenSet.has(env.nonce)) {
+    if (this.seen.has(env.nonce)) {
       throw new Error('nonce replay');
     }
 
@@ -245,11 +256,10 @@ export class Signer {
       throw new Error('mac mismatch');
     }
 
-    this.seenSet.add(env.nonce);
-    this.seenNonces.push(env.nonce);
-    if (this.seenNonces.length > NONCE_CACHE_SIZE) {
-      const evicted = this.seenNonces.shift();
-      if (evicted !== undefined) this.seenSet.delete(evicted);
+    this.seen.set(env.nonce, Date.now());
+    if (this.seen.size > NONCE_CACHE_SIZE) {
+      const oldest = this.seen.keys().next().value;
+      if (oldest !== undefined) this.seen.delete(oldest);
     }
 
     await this.persistReplayCache();
@@ -259,8 +269,11 @@ export class Signer {
 
   private async persistReplayCache(): Promise<void> {
     if (!this.replayCache || !this.secretId) return;
+    const since = Date.now() - REPLAY_PERSIST_MS;
+    const nonces: string[] = [];
+    for (const [nonce, at] of this.seen) if (at >= since) nonces.push(nonce);
     try {
-      await this.replayCache.save({ secretId: this.secretId, nonces: [...this.seenNonces] });
+      await this.replayCache.save({ secretId: this.secretId, nonces });
     } catch {
       // Keep the live connection usable if chrome.storage.session is
       // temporarily unavailable; the in-memory replay gate still applies.

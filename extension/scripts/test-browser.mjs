@@ -1313,7 +1313,9 @@ try {
     for (const e of siteB.elements) assert.ok(Number(e.ref.slice(2)) > maxA, e.ref);
     console.log('PASS: MCP refs from a page that navigated itself cross-site are refused');
     const audit = await popupEval(
-      'chrome.storage.local.get("sallyport_audit").then(value => value.sallyport_audit)',
+      `chrome.storage.local.get(null).then((all) => Object.keys(all)
+        .filter((key) => key.startsWith('sallyport_audit_') && all[key])
+        .map((key) => all[key].entry))`,
     );
     assert.ok(audit.some((row) => row.tool === 'click' && row.ok));
     assert.ok(!JSON.stringify(audit).includes('do-not-record'));
