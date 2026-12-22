@@ -11,6 +11,7 @@ from mcp.types import CallToolRequest, CallToolRequestParams
 
 from sallyport_daemon.bridge import ExtensionNotConnected, ToolError
 from sallyport_daemon.mcp_server import (
+    INSTRUCTIONS,
     TOOLS,
     ToolExecutionError,
     _dispatch_call,
@@ -469,6 +470,153 @@ def test_network_tail_explains_every_body_omission_reason() -> None:
     # replaying a request that changes server state.
     assert "bodyOmissionReason='evicted'" not in desc
     assert "never repeat a POST" in desc
+
+
+# ---------------------------------------------------------------------------
+# The catalogue is context every session pays for on every turn
+# ---------------------------------------------------------------------------
+
+# Tools that change neither the page, nor files, nor tabs. A client may use
+# readOnlyHint to skip a permission prompt or to run calls concurrently, so a
+# tool belongs here only when that is really true. `screenshot` is not: it makes
+# its tab the active one of the agent window and can take the user's focus.
+READ_ONLY_TOOLS = {
+    "list_tabs",
+    "snapshot",
+    "find",
+    "read_text",
+    "get_state",
+    "wait_for",
+    "settle",
+    "status",
+    "console_tail",
+    "network_tail",
+}
+# Acts, but the user cannot lose anything through it.
+HARMLESS_TOOLS = {
+    "hover",
+    "scroll",
+    "reveal",
+    "screenshot",
+    "set_viewport",
+    "print_to_pdf",
+    "save_to_file",
+}
+WAITING_ACTIONS = {
+    "navigate",
+    "reload",
+    "history_go",
+    "click",
+    "mouse_click",
+    "hover",
+    "fill",
+    "select_option",
+    "key_type",
+    "send_keys",
+    "scroll",
+}
+
+
+def _wire(tool: Any) -> dict[str, Any]:
+    dumped: dict[str, Any] = tool.model_dump(exclude_none=True)
+    return dumped
+
+
+def test_catalogue_stays_small() -> None:
+    """It was 105k characters (~26k tokens) before the shared rules moved out.
+    Over the ceiling: cut words, starting with what is repeated on 11 tools or more
+    (waitFor, observe, tabId), before raising it."""
+    size = len(json.dumps([_wire(t) for t in TOOLS], ensure_ascii=False))
+    assert size <= 55_000, size
+
+
+def test_instructions_fit_what_clients_show() -> None:
+    """Clients may cut server instructions at about 2 KB; the tab rule comes first
+    because losing it costs a tab per call."""
+    assert len(INSTRUCTIONS.encode()) <= 1_900
+    first_rule = INSTRUCTIONS.split("\n\n")[1]
+    assert "tabId" in first_rule
+    assert "navigate" in first_rule
+    for needle in ("@eN", "waitFor", "observe", "close_tab"):
+        assert needle in INSTRUCTIONS, needle
+
+
+def test_instructions_reach_the_client() -> None:
+    server = build_server(_FakeBridge())  # type: ignore[arg-type]
+    options = server.create_initialization_options()
+    if "instructions" not in type(options).model_fields:
+        pytest.skip("this mcp version has no server instructions")
+    assert options.instructions == INSTRUCTIONS
+
+
+def test_every_tool_is_annotated_honestly() -> None:
+    names = {t.name for t in TOOLS}
+    assert names >= READ_ONLY_TOOLS | HARMLESS_TOOLS
+    for tool in TOOLS:
+        hints = _wire(tool).get("annotations")
+        assert hints, f"{tool.name}: no annotations"
+        assert hints["readOnlyHint"] is (tool.name in READ_ONLY_TOOLS), tool.name
+        if tool.name not in READ_ONLY_TOOLS:
+            assert hints["destructiveHint"] is (tool.name not in HARMLESS_TOOLS), tool.name
+
+
+def test_wait_conditions_are_the_same_embedded_and_standalone() -> None:
+    by_name = {t.name: t.inputSchema["properties"] for t in TOOLS}
+    assert {n for n, props in by_name.items() if "waitFor" in props} == WAITING_ACTIONS
+    assert {n for n, props in by_name.items() if "observe" in props} == WAITING_ACTIONS
+    standalone = {k: v for k, v in by_name["wait_for"].items() if k != "tabId"}
+    for name in WAITING_ACTIONS:
+        assert by_name[name]["waitFor"]["properties"] == standalone, name
+    text = standalone["text"]["anyOf"]
+    assert text[0] == {"type": "string"}
+    assert text[1] == {
+        "type": "array",
+        "items": {"type": "string"},
+        "minItems": 1,
+        "maxItems": 10,
+    }
+    quiet = standalone["quietMs"]
+    assert (quiet["type"], quiet["minimum"], quiet["maximum"]) == ("integer", 250, 10_000)
+    # Opt-in: a default here would make clients send it.
+    assert "default" not in quiet
+
+
+def test_wait_descriptions_explain_the_outcomes_an_agent_must_interpret() -> None:
+    by_name = {t.name: t for t in TOOLS}
+    embedded = by_name["click"].inputSchema["properties"]["waitFor"]["description"]
+    for reason in (
+        "timeout",
+        "quiet",
+        "bad_ref",
+        "invalid_selector",
+        "domain_not_allowed",
+        "not_loaded",
+        "error",
+        "budgetLimited",
+        "matchedText",
+    ):
+        assert reason in embedded, reason
+    for name in ("navigate", "reload"):
+        assert "stillLoading" in (by_name[name].description or ""), name
+
+
+def test_every_tab_id_states_the_broker_rule() -> None:
+    """Many clients load tools one at a time and never show the instructions, so
+    the rule must be in each tool's own schema."""
+    for tool in TOOLS:
+        tab_id = tool.inputSchema["properties"].get("tabId")
+        if tab_id is None:
+            assert tool.name in {"list_tabs", "save_to_file", "status"}, tool.name
+            continue
+        assert "roker mode" in tab_id["description"], tool.name
+
+
+def test_close_tab_does_not_claim_tabs_outlive_the_session() -> None:
+    """Since 0.27.0 the extension closes a session's tabs when it ends unless the
+    human engaged with them (release.ts:releaseAction)."""
+    desc = next(t for t in TOOLS if t.name == "close_tab").description or ""
+    assert "stays open after your session" not in desc
+    assert "closed when your session ends" in desc
 
 
 # ---------------------------------------------------------------------------

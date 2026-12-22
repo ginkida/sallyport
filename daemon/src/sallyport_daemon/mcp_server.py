@@ -6,6 +6,7 @@ takes care of stdio framing and protocol details.
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 from typing import Any
@@ -36,44 +37,94 @@ class ToolExecutionError(Exception):
 MAX_DETAIL_JSON = 4000
 
 
+# Server-level instructions: the rules that span tools. Clients may cut them at
+# about 2 KB (hence the most important first, and the ceiling pinned in
+# test_mcp_server.py) and some never show them at all, so nothing here may be the
+# ONLY place a tool's own contract is stated — each tool stays usable alone.
+INSTRUCTIONS = (
+    "Sallyport drives the user's own Chrome, with their logins, on the domains they "
+    "allowlisted.\n\n"
+    "TABS. In broker mode (the usual one; `status` shows `mode`) every page call needs "
+    "tabId, and only tabs this session opened work. navigate without tabId opens a tab "
+    "and returns its id: keep it and pass it to every later call, the next navigate "
+    "included, or you open one more tab each time. close_tab each tab when done. Tabs "
+    "left open are closed when the session ends unless the user has used them, so point "
+    "out a page they should keep.\n\n"
+    "REFS. snapshot, find, reveal and observe return @eN refs, accepted wherever a "
+    "selector is. A newer one of these calls on the same tab, a navigation, a reload or "
+    "set_viewport kills all its earlier refs (bad_ref): use only the latest set, and "
+    "locate several elements with ONE find (queries:[...]).\n\n"
+    "FEWER CALLS. Action tools take waitFor (wait for the effect) and observe (return "
+    "the resulting page's elements or text): one call instead of three. Never sleep in "
+    "evaluate or wait for text that cannot appear; with nothing concrete to wait for "
+    "use waitFor:{quietMs:500} or settle.\n\n"
+    "CHOOSING. Known element: find. Look around: snapshot compact:true. Content: "
+    "read_text. Appearance only: screenshot. Click with click, then mouse_click if "
+    "nothing happened. Fields: fill.\n\n"
+    "ERRORS read `Error [code]: message` plus a recovery hint: follow it. The allowlist, "
+    "evaluate and password gates are the user's decisions: report them, do not work "
+    "around them."
+)
+
+# Tool annotations are given as plain mappings, not `mcp.types.ToolAnnotations`:
+# that class only exists from mcp 1.7 while pyproject allows 1.0. A newer SDK
+# validates the mapping into the class; an older one passes it through as an
+# extra field, so the wire form is the same.
+#
+# They must be HONEST, because a client may use readOnlyHint to skip a permission
+# prompt or to run calls concurrently: read-only means the call changes neither
+# the page, nor files, nor tabs. destructiveHint marks a call through which the
+# user can lose something — including indirectly (a click can press Delete).
+_READS: Any = {"readOnlyHint": True}
+_ACTS: Any = {"readOnlyHint": False, "destructiveHint": False}
+_CAN_LOSE_DATA: Any = {"readOnlyHint": False, "destructiveHint": True}
+
+_SELECTOR_SCHEMA: dict[str, Any] = {"type": "string", "description": "CSS or @eN"}
+
+# The wait conditions, shared by wait_for and the embedded waitFor.
+_WAIT_PROPERTIES: dict[str, Any] = {
+    "selector": _SELECTOR_SCHEMA,
+    "text": {
+        "anyOf": [
+            {"type": "string"},
+            {
+                "type": "array",
+                "items": {"type": "string"},
+                "minItems": 1,
+                "maxItems": 10,
+            },
+        ],
+        "description": "Rendered-text substring, case-sensitive; array = any of",
+    },
+    "timeoutMs": {"type": "integer", "minimum": 0, "maximum": 30000, "default": 10000},
+    "absent": {
+        "type": "boolean",
+        "default": False,
+        "description": "Wait until gone",
+    },
+    "quietMs": {
+        "type": "integer",
+        "minimum": 250,
+        "maximum": 10000,
+        "description": "Give up after this long without DOM changes; alone = wait for quiet",
+    },
+}
+
 # Embedded post-action wait, shared by every tool whose action is normally
 # followed by "…and now wait for the page to react": navigate, reload,
 # history_go, click, mouse_click, hover, fill, select_option, key_type,
-# send_keys and scroll.
+# send_keys and scroll. Its text is repeated 11 times in the catalogue, so every
+# word here costs eleven.
 _WAIT_FOR_SCHEMA: dict[str, Any] = {
     "type": "object",
-    "properties": {
-        "selector": {"type": "string", "description": "CSS selector or @eN ref"},
-        "text": {
-            "type": "string",
-            "description": (
-                "Substring of the page's RENDERED text (innerText; not script or hidden source)"
-            ),
-        },
-        "timeoutMs": {"type": "integer", "minimum": 0, "maximum": 30000, "default": 10000},
-        "absent": {
-            "type": "boolean",
-            "default": False,
-            "description": "Wait until GONE instead of present",
-        },
-    },
+    "properties": _WAIT_PROPERTIES,
     "additionalProperties": False,
     "description": (
-        "Post-action wait (same engine as wait_for): poll until selector/text is "
-        "present-and-visible, or gone with absent=true. A CSS selector is present "
-        "if ANY match is laid out and gone only when NONE is (not necessarily the "
-        "first match, which click/fill act on). The wait shares the call's ~50 s "
-        "budget with the action before it (a page load can take 30 s): it gets what "
-        "is left, and says so with budgetLimited=true (timeoutMs is then the time it "
-        "actually had). Saves the follow-up wait_for "
-        "call — prefer it over a separate one. Adds wait:{found, elapsedMs, reason?}; "
-        "a wait timeout or error never fails the action. On found=false, reason says "
-        "why: 'timeout' (not true yet — longer may help), 'bad_ref' (stale @eN after a "
-        "re-render — re-snapshot), 'invalid_selector' (malformed CSS you passed — "
-        "permanent), 'domain_not_allowed' (the page navigated off the allowlist WHILE "
-        "waiting — the action still happened, but the tab is somewhere you may not "
-        "read; check where it went before continuing), 'not_loaded' (navigate opened a "
-        "tab whose page never committed — nothing to wait on yet), 'error' (other)."
+        "Then wait until selector and/or text (both if both given) shows. Adds wait:{found, "
+        "elapsedMs, reason?, matchedText?}; found=false does not fail the action. reason: "
+        "timeout, quiet (quietMs passed, still false), bad_ref (dead @eN), invalid_selector, "
+        "domain_not_allowed (tab left the allowlist), not_loaded, error. budgetLimited: cut short "
+        "by the call's ~50 s."
     ),
 }
 
@@ -82,45 +133,25 @@ _WAIT_FOR_SCHEMA: dict[str, Any] = {
 # an action's own result says almost nothing about the resulting page — so the
 # agent's next call was a snapshot it had no way to avoid. Folding it in turns
 # act → look into one call, i.e. removes a whole model turn from every step of
-# a task.
+# a task. Repeated 11 times, like the wait above.
 _OBSERVE_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
         "snapshot": {
             "type": "string",
             "enum": ["compact", "tree"],
-            "description": (
-                "'compact' = flat list of actionable elements {ref, role, name} — what "
-                "you need to click the next thing, and much smaller; 'tree' = the full "
-                "accessibility tree"
-            ),
+            "description": "compact (preferred): actionable elements only",
         },
-        "text": {"type": "boolean", "default": False, "description": "Page visible text"},
-        "maxChars": {
-            "type": "integer",
-            "minimum": 1,
-            "maximum": 20000,
-            "default": 2000,
-            "description": "Cap on observed text",
-        },
+        "text": {"type": "boolean", "default": False},
+        "maxChars": {"type": "integer", "minimum": 1, "maximum": 20000, "default": 2000},
     },
     "additionalProperties": False,
     "description": (
-        "Post-action look at the page, run after waitFor — saves the follow-up "
-        "snapshot/read_text call, and after navigate/reload/history_go (which kill "
-        "every @eN you hold) that call was otherwise unavoidable. Needs snapshot "
-        "and/or text:true. Returns observed:{source, elements|tree, text?, truncated?, "
-        "totalChars?, nextOffset?, snapshotTruncated?, skipped?, error?}, elements "
-        "being {ref, role, name, value?, type?} — truncated: "
-        "the TEXT was cut, resume with read_text offset=nextOffset; snapshotTruncated: "
-        "the ELEMENT LIST is partial (walker caps), so what you want may not be in it; "
-        "error: the look failed, the action still succeeded; skipped: nothing was read, "
-        "'domain_not_allowed' (the tab redirected off the allowlist), 'tab_gone', or "
-        "'budget' (a slow load and wait spent the call's time — snapshot next call), or "
-        "'not_loaded' (navigate opened a tab whose page has not committed yet). "
-        "A snapshot observation RE-MINTS the tab's @eN, so refs from an earlier "
-        "snapshot stop resolving (bad_ref, never a silent rebind) — use the ones it "
-        "returns. Prefer 'compact': this payload is re-read on every later turn."
+        "Then return the resulting page, after waitFor. Needs snapshot and/or text:true. "
+        "Adds observed:{elements|tree, text?, ...}; its @eN replace all earlier ones. "
+        "truncated: text cut, continue with read_text offset=nextOffset. snapshotTruncated: "
+        "elements missing. skipped: not read (domain_not_allowed, tab_gone, budget, "
+        "not_loaded). error: only the look failed."
     ),
 }
 
@@ -130,74 +161,59 @@ _OBSERVE_SCHEMA: dict[str, Any] = {
 _TAB_ID_SCHEMA: dict[str, Any] = {
     "type": "integer",
     "description": (
-        "Target tab. In BROKER mode (a shared broker daemon serving several "
-        "sessions) a tabId is REQUIRED on every act/read tool — there is no "
-        "active-tab fallback — and must reference a tab THIS session created "
-        "(navigate with no tabId, or newTab:true, opens one you own and returns "
-        "its tabId), else the call fails with tab_required/tab_not_owned. In "
-        "STANDALONE mode it is optional for most tools (defaults to the active "
-        "tab in the current window); a few tools (e.g. close_tab) require it in "
-        "both modes."
+        "From navigate. Required in broker mode (own tabs only); standalone default: active tab"
     ),
 }
 
-# Mirrors the tool registry in extension/src/tools.ts. Kept short and explicit
-# so Claude knows the shape of every call without guessing.
+# navigate, reload and history_go: what a quiet leave (extension quiet-leave.ts)
+# does to the page being left.
+_QUIET_LEAVE = (
+    "Leaving a page in your own tab shows no 'Leave site?' prompt and loses unsaved input (unless "
+    "the user has used the tab): beforeunload listeners added with addEventListener still run but "
+    "cannot stop it, an onbeforeunload handler does NOT run."
+)
+
+_ROLE_SCHEMA: dict[str, Any] = {
+    "oneOf": [
+        {"type": "string"},
+        {"type": "array", "items": {"type": "string"}},
+    ],
+}
+
+# Mirrors the tool registry in extension/src/tools.ts. The whole catalogue is
+# context a session pays for on every turn (test_mcp_server.py caps its size), so
+# a description says what changes what the agent should DO and nothing else:
+# rationale belongs in the extension source, recovery advice for an error code in
+# error_taxonomy.py, which reaches the agent exactly when the error does. The
+# first sentence identifies the tool: clients rank deferred tools by it.
 TOOLS: list[Tool] = [
     Tool(
         name="list_tabs",
         description=(
-            "List open browser tabs (tabId, url, title, active, windowId). In broker "
-            "mode (a shared broker daemon serving several sessions) this is owner-scoped: "
-            "it returns only the tabs THIS session created, never the human's or another "
-            "session's tabs — plus any the PAGE opened while you were driving one of "
-            "them (a target=_blank link, a window.open, an OAuth popup), which are "
-            "adopted for you and reported as openedTabs:[{tabId}] on the call that "
-            "triggered them; drive those by tabId like any tab you own."
+            "List open browser tabs (tabId, url, title, active, windowId). In broker mode "
+            "only the tabs THIS session opened, plus those its pages opened (a "
+            "target=_blank link, window.open, an OAuth popup): these are yours too, and "
+            "are reported as openedTabs:[{tabId}] by the call that triggered them."
         ),
         inputSchema={"type": "object", "properties": {}, "additionalProperties": False},
+        annotations=_READS,
     ),
     Tool(
         name="navigate",
         description=(
-            "Open a URL. The destination domain must be in the extension's allowlist "
-            "or the call fails with domain_not_allowed. A navigate that OPENS a tab "
-            "and whose page does not finish loading in time still succeeds, with "
-            "loaded=false and the new tabId: keep using that tab instead of navigating "
-            "again (until its page commits, calls on it may answer no_url — retry them "
-            "with the same tabId). Set newTab=true to open a "
-            "new tab; otherwise updates the tab passed in tabId, or the active tab "
-            "in the current window if tabId is omitted. In broker mode (a shared "
-            "broker daemon) there is no active-tab fallback: a navigate with no tabId "
-            "opens a NEW tab you own, and a tabId must reference a tab you created "
-            "(else tab_not_owned) — so pass back the tabId you were given when you are "
-            "continuing on the SAME page rather than opening another one for every step. "
-            "When your session ends the extension closes the tabs you left open, unless "
-            "the human has looked at them — so a page the human should keep must be "
-            "pointed out to them, not just left behind. Until then every open tab is a "
-            "live page in their browser, and the extension caps how many "
-            "may exist at once: past the cap it closes the least recently used ones it is "
-            "allowed to (never one the human has looked at), and a later call naming a "
-            "closed tab answers tab_gone. Call close_tab when you are done with a tab; "
-            "once you hold several, the result of a navigate that opened another one "
-            "carries openTabs (how many you now have open) — reuse or close some. "
-            "Navigating a tab you created away from its page raises no 'Leave site?' "
-            "prompt (unless the human has used that tab or has it in front of them): "
-            "beforeunload listeners the page added with addEventListener still run "
-            "but cannot cancel the leave, and an onbeforeunload handler "
-            "(window.onbeforeunload / <body onbeforeunload>) is switched off for the "
-            "leave and does NOT run — don't count on a draft save in one. A navigate "
-            "that does not leave the page gives them their say back. "
-            "waitFor polls after the "
-            "load until a selector/text shows up — on SPAs 'loaded' rarely means "
-            "'rendered', so prefer navigate+waitFor over navigate then wait_for. "
-            "Returns {tabId, url, wait?} where url is where the tab ACTUALLY "
-            "landed, not the URL you asked for — plus redirectedFrom carrying "
-            "your requested URL when they differ, which is how an SSO bounce, a "
-            "consent wall, a shortener or an expired session announces itself. "
-            "A navigate invalidates every @eN you hold, so a follow-up snapshot is "
-            "otherwise unavoidable — pass observe:{snapshot:'compact'} to get the "
-            "new page's actionable elements back with this call instead."
+            "Open a URL in a browser tab, new or existing. The domain must be allowlisted by the "
+            "user. tabId navigates that tab: do this to continue in a tab you have. newTab=true, "
+            "or no tabId in broker mode, opens a NEW tab; no tabId in standalone replaces the "
+            "active tab's page. Pass waitFor for the content you need ('loaded' rarely means "
+            "'rendered' on an SPA) and observe:{snapshot:'compact'} for its elements: the tab's "
+            "earlier @eN are dead. The result's url is where the tab really landed; "
+            "redirectedFrom appears when that is not what you asked for (login, consent wall, "
+            "shortener). stillLoading=true: waitFor held before the page finished loading; go on. "
+            "loaded=false: a new tab's page is slow; keep using this tabId (retry on no_url), do "
+            "not navigate again. openTabs: how many tabs you hold; close some. Call close_tab "
+            "when done with a tab. In broker mode your least recently used tabs are closed past a "
+            "limit (then: tab_gone) and the rest when your session ends, unless the user has used "
+            "them: point out a page they should keep. " + _QUIET_LEAVE
         ),
         inputSchema={
             "type": "object",
@@ -211,50 +227,40 @@ TOOLS: list[Tool] = [
             "required": ["url"],
             "additionalProperties": False,
         },
+        annotations=_CAN_LOSE_DATA,
     ),
     Tool(
         name="close_tab",
         description=(
-            "Close a tab by tabId. Do this as soon as you are done with a tab: a tab "
-            "you opened stays open after your session ends, and the human is the one who "
-            "has to sweep up what you left behind. tabId is required — there is no "
-            "implicit fallback because closing the wrong tab destroys user work. "
-            "Allowlist-gated: the tab's URL must be in the extension's "
-            "allowlist, otherwise the call fails with domain_not_allowed "
-            "(prevents an agent from closing non-allowlisted tabs it can "
-            "still see via list_tabs). A tab you created (broker mode) is exempt "
-            "from that check. Any tab an agent created closes, unless the human has "
-            "used it or has it in front of them, without its 'Leave site?' prompt — "
-            "the page's beforeunload handlers do not run, so unsaved input on it is "
-            "discarded."
+            "Close a tab by tabId. Do it as soon as you are done: an open tab is a live page in "
+            "the user's browser. In broker mode the tabs you leave open are closed when your "
+            "session ends, except those the user has used. A tab you opened closes without a "
+            "'Leave site?' prompt and unsaved input on it is lost, unless the user has used it or "
+            "has it in front of them. In standalone mode the tab's URL must be in the allowlist."
         ),
         inputSchema={
             "type": "object",
-            "properties": {"tabId": _TAB_ID_SCHEMA},
+            "properties": {
+                "tabId": {
+                    "type": "integer",
+                    "description": (
+                        "The tab to close; always required. In broker mode only a tab this "
+                        "session opened"
+                    ),
+                }
+            },
             "required": ["tabId"],
             "additionalProperties": False,
         },
+        annotations=_CAN_LOSE_DATA,
     ),
     Tool(
         name="reload",
         description=(
-            "Reload a tab. Pass bypassCache=true to force a hard reload that "
-            "skips the HTTP cache (equivalent to Ctrl/Cmd+Shift+R). The "
-            "destination must already be in the allowlist; refs from the "
-            "previous snapshot are invalidated, so pass waitFor to poll for the "
-            "reloaded page's content in the same call rather than spending a "
-            "second one on wait_for. Returns {tabId, url, bypassCache} where url "
-            "is where the tab ACTUALLY ended up — plus redirectedFrom when that "
-            "differs from the page you reloaded, which is the usual tell that the "
-            "session expired and the app bounced you to a login page. Refs are "
-            "invalidated, so pass observe:{snapshot:'compact'} to get fresh ones "
-            "back here rather than spending a snapshot call on it. A tab you "
-            "created reloads without a 'Leave site?' prompt (unless the human has "
-            "used that tab or has it in front of them): beforeunload listeners the "
-            "page added with addEventListener still run but cannot cancel the leave, "
-            "and an onbeforeunload handler (window.onbeforeunload / <body "
-            "onbeforeunload>) is switched off for the leave and does NOT run (a "
-            "reload that does not happen gives them their say back)."
+            "Reload a tab; bypassCache=true skips the HTTP cache. Earlier @eN are dead: pass "
+            "waitFor and observe. redirectedFrom means it landed elsewhere (usually an expired "
+            "session); stillLoading=true: waitFor held before the page finished loading. "
+            + _QUIET_LEAVE
         ),
         inputSchema={
             "type": "object",
@@ -266,56 +272,23 @@ TOOLS: list[Tool] = [
             },
             "additionalProperties": False,
         },
+        annotations=_CAN_LOSE_DATA,
     ),
     Tool(
         name="history_go",
         description=(
-            "Go back or forward through a tab's own session history — the "
-            "browser's back/forward buttons. Use it to return to the previous "
-            "page after following a link, when you no longer have that page's "
-            "URL to re-navigate to. direction:'back'|'forward'; steps hops "
-            "several entries in ONE jump (default 1; intermediate pages never "
-            "load). The LANDING entry is allowlist-checked before anything "
-            "moves — going back can't reach a non-allowlisted page that "
-            "happens to sit in the history (you get domain_not_allowed; the "
-            "destination's hostname is NOT echoed, to avoid leaking "
-            "non-allowlisted browsing-history hosts back to you). History "
-            "that doesn't reach that far → no_history (the message says how "
-            "far it does reach); a same-document hop (SPA pushState) may not "
-            "fire a load at all. On a timeout, do NOT assume the hop failed — "
-            "it may have already landed before the load watchdog fired; "
-            "check where you are with read_text/snapshot before retrying. "
-            "A tab you created (and the human has not used and does not have in "
-            "front of them) leaves its page without a 'Leave site?' prompt: "
-            "beforeunload listeners the page added with addEventListener still run "
-            "but cannot cancel the leave, and an onbeforeunload handler "
-            "(window.onbeforeunload / <body onbeforeunload>) is switched off for the "
-            "leave and does NOT run (they get their say back if the hop stays in the "
-            "same document or does not happen). "
-            "On any other tab, if a beforeunload prompt on the page you're leaving "
-            "gets dismissed (the default unless you armed handle_dialog to "
-            "accept it), the hop is verified to have actually happened before "
-            "success is reported — a cancelled hop fails with "
-            "navigation_cancelled instead of silently claiming you moved. "
-            "Refs from the previous snapshot are invalidated — re-snapshot "
-            "after. waitFor polls for the landing page's element/text in the "
-            "same call (SPAs render long after 'loaded'). Structured CDP "
-            "only — no JS eval. Domain must be in allowlist."
+            "Go back or forward in a tab's history. steps hops several entries in one jump. The "
+            "landing page must be allowlisted, else nothing moves; no_history says how far the "
+            "history reaches. On a timeout the hop may already have landed: check with read_text "
+            "or snapshot, do not just retry. navigation_cancelled: the page's beforeunload prompt "
+            "was dismissed and the tab did not move (arm handle_dialog to accept it). Earlier @eN "
+            "are dead: pass observe. " + _QUIET_LEAVE
         ),
         inputSchema={
             "type": "object",
             "properties": {
-                "direction": {
-                    "type": "string",
-                    "enum": ["back", "forward"],
-                    "description": "Which way to move through the tab's history",
-                },
-                "steps": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "default": 1,
-                    "description": "How many history entries to hop in one jump",
-                },
+                "direction": {"type": "string", "enum": ["back", "forward"]},
+                "steps": {"type": "integer", "minimum": 1, "default": 1},
                 "tabId": _TAB_ID_SCHEMA,
                 "waitFor": _WAIT_FOR_SCHEMA,
                 "observe": _OBSERVE_SCHEMA,
@@ -323,41 +296,23 @@ TOOLS: list[Tool] = [
             "required": ["direction"],
             "additionalProperties": False,
         },
+        annotations=_CAN_LOSE_DATA,
     ),
     Tool(
         name="snapshot",
         description=(
-            "Return the accessibility tree of the current/target tab. Interactive "
-            "elements get stable refs like @e1, @e2 which other tools accept in place "
-            "of CSS selectors. If the a11y tree exposes suspiciously few "
-            "interactive elements (canvas-style SPAs like Telegram Web render an "
-            "empty or stale tree), a DOM walk runs as a cross-check and whichever "
-            "side finds more actionable elements wins — visible text + "
-            "interactive elements with the same @eN refs; the result's `source` "
-            "field says which path won ('a11y' or 'dom'). mode forces a path: "
-            "'auto' (default), 'a11y', 'dom'. "
-            "compact=true returns a flat `elements` list of just the actionable "
-            "elements ({ref, role, name, value?, type?}) instead of the full tree "
-            "— much smaller; use it when you need something to click, not the page "
-            "text. The answer is CAPPED (2000 tree nodes / 400 elements / 200 chars "
-            "per name) and sets truncated=true when it hit those caps: the page is "
-            "bigger than what came back, so narrow with selector or compact=true, or "
-            "use find when you already know what you are looking for. "
-            "`type` (DOM-sourced snapshots) is the input's HTML type, so a "
-            "field that reads as `textbox` but is actually `type=password` is "
-            "visible before you fill it. "
-            "IFRAMES: a frame is a separate document, so NOTHING inside one is in "
-            "this tree — the frame appears as an `iframe` node (named by its src "
-            "where the page exposes it) and the result lists the child-frame "
-            "origins in `frames`. If what you need is inside one, open that frame "
-            "URL in its own tab with navigate (it must be allowlisted in its own "
-            "right); read_text, find and click cannot reach into it from here. "
-            "selector (CSS or @eN) scopes the snapshot to one subtree (always a "
-            "DOM walk, source='dom') — on big SPAs snapshot just the panel you "
-            "work with (chat list, composer) instead of the whole page; combine "
-            "with compact for the smallest result. To locate a few specific "
-            "elements by role/name, `find` is cheaper than scanning a full "
-            "snapshot. Domain must be in allowlist."
+            "Snapshot the page as an accessibility tree in which interactive elements carry refs "
+            "(@e1, @e2) that other tools accept instead of a CSS selector. compact=true returns "
+            "only a flat `elements` list {ref, role, name, value?, type?}: much smaller, use it "
+            "to find something to click. selector limits it to one subtree. For elements you can "
+            "name `find` is cheaper; for content, read_text. Each snapshot kills the tab's "
+            "earlier @eN. truncated=true: caps hit (2000 nodes, 400 elements), so what you want "
+            "may be missing; narrow with selector, compact or find. type='password' marks a "
+            "password field (reported in DOM-sourced snapshots). Iframe content is NOT included: "
+            "`frames` lists the child frames' origins. read_text, find and click cannot reach it "
+            "either: open the frame's URL in its own tab (it must be allowlisted itself). mode: "
+            "auto also walks the DOM when the accessibility tree looks empty and keeps the better "
+            "one; `source` says which."
         ),
         inputSchema={
             "type": "object",
@@ -368,100 +323,67 @@ TOOLS: list[Tool] = [
                     "enum": ["auto", "a11y", "dom"],
                     "default": "auto",
                 },
-                "compact": {
-                    "type": "boolean",
-                    "default": False,
-                    "description": "Flat list of interactive elements only, no tree",
-                },
+                "compact": {"type": "boolean", "default": False},
                 "selector": {
                     "type": "string",
-                    "description": "Scope to this subtree (CSS selector or @eN ref)",
+                    "description": "Only this subtree (CSS selector or @eN)",
                 },
             },
             "additionalProperties": False,
         },
+        annotations=_READS,
     ),
     Tool(
         name="read_text",
         description=(
-            "Read the text content of the page, or of a specific element if ref is given. "
-            "No arbitrary JS — uses CDP's Runtime.callFunctionOn with a fixed function. "
-            "Output is capped at 20000 chars by default (override with maxChars, max "
-            "200000); a cut result carries truncated=true, totalChars and nextOffset. "
-            "To read on past the cut, call again with offset=<nextOffset> — do NOT "
-            "re-read from zero with a bigger maxChars, that pays for the same "
-            "characters twice and leaves both copies in your context. Prefer ref / a "
-            "scoped target over whole-page reads on chat-style SPAs. A whole-page read "
-            "does NOT cross into iframes, so when the page has any, the result lists their "
-            "origins in `frames` — if the text looks short or empty and `frames` is "
-            "present, that is where the content is: open that frame's URL in its own tab "
-            "(it must be allowlisted in its own right)."
+            "Read the visible text of the page, or of one element given its @eN ref (better "
+            "on chat-style SPAs). A result cut at maxChars has truncated=true, totalChars "
+            "and nextOffset: continue with offset=<nextOffset>, do not re-read from the "
+            "start with a bigger maxChars. Iframe text is NOT included: if the text looks "
+            "short or empty and `frames` lists origins, the content is there; open that "
+            "frame's URL in its own tab (it must be allowlisted itself)."
         ),
         inputSchema={
             "type": "object",
             "properties": {
-                "ref": {"type": "string", "description": "Optional @eN ref from snapshot"},
+                "ref": {"type": "string", "description": "@eN; omit for the whole page"},
                 "maxChars": {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": 200000,
                     "default": 20000,
-                    "description": "Cap on returned characters",
                 },
                 "offset": {
                     "type": "integer",
                     "minimum": 0,
                     "default": 0,
-                    "description": (
-                        "Start reading at this character — pass the previous call's "
-                        "nextOffset to continue where it stopped"
-                    ),
+                    "description": "Start here: the previous call's nextOffset",
                 },
                 "tabId": _TAB_ID_SCHEMA,
             },
             "additionalProperties": False,
         },
+        annotations=_READS,
     ),
     Tool(
         name="get_state",
         description=(
-            "Cheap element probe — answer 'is this still here / visible / "
-            "where / what does it say' WITHOUT a full snapshot. selector is a CSS "
-            "selector or an @eN ref, OR an array of up to 10 of them: a "
-            "post-action check is usually several assertions at once ('the dialog "
-            "is gone AND the row appeared AND the toast shows'), and batching "
-            "them costs one round-trip instead of one each. With an array the "
-            "result is {elements:[{selector, …the same per-element shape}]}, in "
-            "the order you asked; a malformed CSS selector anywhere in the batch "
-            "fails the whole call with bad_args. Use it to verify an action's effect or "
-            "re-check a ref after navigation in one tiny round-trip instead of "
-            "re-snapshotting the whole page. It NEVER errors on a missing element: "
-            "a vanished node returns {exists:false, reason} (reason is "
-            "'not_found' for a CSS miss, 'unknown_ref' for an @eN this tab never "
-            "minted / lost on navigation, 'detached' for a ref whose node died) — "
-            "so it is safe to poll. {exists:null, reason:'unknown'} means an @eN "
-            "could not be placed in the current page (the browser did not say "
-            "which document the tab shows): NOT gone — poll again, or re-snapshot "
-            "if it persists. On a hit returns {exists:true, visible, tag, "
-            "text, box?:{x,y,width,height}, inViewport?, ref?, role?, name?}: "
-            "`visible` is true when the FIRST match has a laid-out box (wait_for "
-            "weighs EVERY match of a CSS selector, so use it for present/gone of a "
-            "repeated one like .spinner); `box`/`inViewport` (viewport-relative CSS px, the same "
-            "coordinates mouse_click's x/y take) appear only when visible; `text` "
-            "is trimmed innerText capped at 2000 chars (override maxChars, max "
-            "20000; truncated/textLen mark a cut). Does NOT read input .value (so "
-            "it can't expose a password field's contents — use snapshot's `type` "
-            "or fill's read-back for field state). Structured CDP only, no "
-            "evaluate flag. Domain must be in allowlist."
+            "Check whether elements exist, are visible, where they are and what they say, without "
+            "a snapshot. An array of up to 10 selectors is checked at once, returning "
+            "{elements:[{selector, ...}]}; one malformed CSS selector fails the whole call "
+            "(bad_args). A missing element is not an error: {exists:false, reason: not_found | "
+            "unknown_ref (this @eN is dead) | detached}. {exists:null, reason:'unknown'}: could "
+            "not tell, NOT gone; ask again or re-snapshot. Found: {exists:true, visible, tag, "
+            "text, box?, inViewport?, ...}, box in the CSS px mouse_click takes, text cut at "
+            "maxChars (truncated). It judges the FIRST match; for a repeated selector such as "
+            ".spinner use wait_for, which weighs all. It never reads a field's value: use "
+            "snapshot for that."
         ),
         inputSchema={
             "type": "object",
             "properties": {
                 "selector": {
-                    "description": (
-                        "CSS selector or @eN ref — or an array of up to 10 of them to "
-                        "check several conditions in one call"
-                    ),
+                    "description": "CSS selector or @eN, or an array of them",
                     "oneOf": [
                         {"type": "string"},
                         {
@@ -477,138 +399,76 @@ TOOLS: list[Tool] = [
                     "minimum": 1,
                     "maximum": 20000,
                     "default": 2000,
-                    "description": "Cap on returned text characters (per element)",
                 },
                 "tabId": _TAB_ID_SCHEMA,
             },
             "required": ["selector"],
             "additionalProperties": False,
         },
+        annotations=_READS,
     ),
     Tool(
         name="console_tail",
         description=(
-            "Read the page's recent console errors/warnings and uncaught "
-            "exceptions for a tab — so you can tell 'the click succeeded but the "
-            "SPA's handler threw and the page is wedged' from a page that's "
-            "merely slow. Returns {enabled, entries:[{ts, level, text, "
-            "origin}], truncated?} (oldest→newest; level is 'error'|'warning'). "
-            "OPT-IN: capture must be turned on in the extension popup "
-            "(off by default) — when it's off you get {enabled:false, "
-            "entries:[]}, NOT an error, so an empty result isn't misread as 'no "
-            "errors'. Capture begins at the first bridge attach with the "
-            "setting on — there is NO history replay, so errors thrown before "
-            "then aren't captured. Entries are origin-filtered to the allowlist "
-            "(a tab that navigated cross-origin won't leak a non-allowlisted "
-            "origin's console). limit caps how many recent entries return "
-            "(default 50, max 50). Structured CDP event capture only — no JS "
-            "eval. Domain must be in allowlist."
+            "Read a tab's recent console errors, warnings and uncaught exceptions (e.g. a click "
+            "whose handler threw). Returns {enabled, entries:[{ts, level, text, origin}], "
+            "truncated?}, oldest first. enabled=false means the user has not turned console "
+            "capture on in the extension popup, NOT that there were no errors. Capture starts at "
+            "the first tool call on the tab, without history. Only allowlisted origins are "
+            "reported."
         ),
         inputSchema={
             "type": "object",
             "properties": {
-                "limit": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": 50,
-                    "default": 50,
-                    "description": "Max recent entries to return",
-                },
+                "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 50},
                 "tabId": _TAB_ID_SCHEMA,
             },
             "additionalProperties": False,
         },
+        annotations=_READS,
     ),
     Tool(
         name="network_tail",
         description=(
-            "Read the page's recent XHR/fetch responses for a tab — the DATA "
-            "behind canvas dashboards. A chart drawn on <canvas> (Yandex "
-            "Metrika, Chart.js, ECharts, WebGL) has NO readable DOM, so "
-            "snapshot/read_text find nothing and a screenshot needs slow, "
-            "imprecise vision — but the numbers arrived as JSON on the wire, and "
-            "this surfaces those response bodies so you pull exact figures "
-            "instead. Returns {enabled, entries:[{ts, method, url, urlTruncated?, "
-            "status, type, contentType, size, origin, body?, bodyTruncated?, "
-            "bodyOmitted?, bodyPending?, bodyOmissionReason?}], truncated?} "
-            "(oldest→newest; type is 'xhr'|'fetch'; "
-            "origin is the response host; body is the response text, omitted for "
-            "binary/unavailable; urlTruncated=true means url was clipped to ~4 KiB "
-            "(a prefix — don't re-fetch that url)). OPT-IN: capture "
-            "must be turned on "
-            "in the extension popup ('capture API responses', off by default) — "
-            "when it's off you get {enabled:false, entries:[]}, NOT an error. "
-            "Capture begins at the first bridge attach with the setting on — "
-            "there is NO history replay, so RELOAD the tab (or navigate) after "
-            "enabling so the dashboard re-fetches its data, then read. Entries "
-            "are origin-filtered to the allowlist (a dashboard whose data API is "
-            "on another host needs THAT host allowlisted too). Use filter (URL "
-            "substring, e.g. 'stat' or 'api') to narrow to the data endpoint; "
-            "limit caps recent entries (default 20, max 100). Each body is "
-            "capped (~256 KiB, bodyTruncated=true); if a big result would exceed "
-            "the frame budget the OLDEST bodies drop to metadata "
-            "(bodyOmitted=true) — so narrow with filter + a small limit to get "
-            "the body. bodyPending=true means the response finished but its body "
-            "read is queued or still running (bursts are queued, not dropped); read "
-            "again shortly. bodyOmissionReason='capture_busy' means the tab's body-read "
-            "queue overflowed (>100 waiting) so this body was never read; filtering "
-            "cannot recover it. bodyOmissionReason='cache_limit' means the retained-body "
-            "cache limit was reached; metadata is kept but filtering cannot recover "
-            "it. bodyOmissionReason='unavailable' means Chrome holds no body for "
-            "this response — dropped from the tab's capture buffer (a response "
-            "over ~10 MB decoded is never kept, ~5 MB if it has any non-Latin-1 "
-            "text; older ones are pushed out once the buffer fills) or never "
-            "stored at all (typically an EMPTY body) — so re-reading cannot recover "
-            "it. Do NOT blindly re-fetch it: only replay a safe, idempotent GET "
-            "with fetch_in_page (saveAs for a large one); never repeat a POST/PUT/"
-            "DELETE or a signed / one-shot request just to see its body. Structured CDP "
-            "event capture only — no JS eval. Domain must be in allowlist."
+            "Read a tab's recent XHR/fetch responses with their bodies: the exact data behind "
+            "canvas/WebGL charts and dashboards, which have no readable DOM. Returns {enabled, "
+            "entries:[{ts, method, url, urlTruncated?, status, type, contentType, size, origin, "
+            "body?, bodyTruncated?, bodyPending?, bodyOmitted?, bodyOmissionReason?}], "
+            "truncated?}, oldest first. enabled=false: the user has not turned on 'capture API "
+            "responses' in the extension popup. There is no history: RELOAD the tab once it is "
+            "on, then read. The data API's own host must be allowlisted too. Narrow with filter "
+            "and a small limit: a body is cut at ~256 KiB (bodyTruncated), and when the result is "
+            "too big the oldest bodies are dropped (bodyOmitted). urlTruncated: url is only a "
+            "prefix, do not fetch it. bodyPending: read again shortly. These bodies cannot be "
+            "recovered by reading again: bodyOmissionReason='capture_busy' (too many at once), "
+            "bodyOmissionReason='cache_limit' (cache full), bodyOmissionReason='unavailable' "
+            "(Chrome holds none: empty, over ~10 MB, or pushed out). Replay only a safe, "
+            "idempotent GET with fetch_in_page; never repeat a POST/PUT/DELETE or a signed or "
+            "one-shot request to see its body."
         ),
         inputSchema={
             "type": "object",
             "properties": {
-                "filter": {
-                    "type": "string",
-                    "description": (
-                        "Only return entries whose URL contains this substring (e.g. 'stat', 'api')"
-                    ),
-                },
-                "limit": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": 100,
-                    "default": 20,
-                    "description": "Max recent entries to return",
-                },
+                "filter": {"type": "string", "description": "URL substring, e.g. 'api'"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
                 "tabId": _TAB_ID_SCHEMA,
             },
             "additionalProperties": False,
         },
+        annotations=_READS,
     ),
     Tool(
         name="handle_dialog",
         description=(
-            "See and steer native JS dialogs (alert/confirm/prompt/"
-            "beforeunload) on a tab. An open dialog FREEZES the page's JS — "
-            "clicks and waits then time out — and the dialog is native browser "
-            "UI no other tool can see or click. With handling enabled every "
-            "dialog is answered automatically the moment it opens (alert → OK, "
-            "confirm/prompt/beforeunload → cancel) and recorded. Call with no "
-            "action to read what happened: {enabled, armed, recent:[{ts, type, "
-            "message, origin, response:{accept, promptText?}, armed}]} "
-            "(oldest→newest). Pass action:'accept'|'dismiss' (+promptText to "
-            "answer a prompt()) to ARM the response for the NEXT dialog on the "
-            "tab — a one-shot, consumed by the first dialog, replaced by "
-            "re-arming: e.g. arm accept, THEN click the button that opens "
-            "confirm('Delete?'); arm accept before a navigation blocked by a "
-            "beforeunload handler. OPT-IN: handling must be turned on in the "
-            "extension popup ('auto-handle JS dialogs', off by default) — when "
-            "it's off you get {enabled:false}, NOT an error, and dialogs "
-            "behave natively (the page stays frozen until a human clicks "
-            "them). Handling begins at the first bridge attach with the "
-            "setting on — a dialog already open before then is NOT answered. "
-            "Recorded entries are origin-filtered to the allowlist. Structured "
-            "CDP only — no JS eval. Domain must be in allowlist."
+            "See and answer native JS dialogs (alert/confirm/prompt/beforeunload), which freeze "
+            "the page and are invisible to other tools. Dialogs are answered automatically as "
+            "they open: alert OK, all others cancel. To accept one, ARM the answer BEFORE the "
+            "action that opens it: action:'accept' (promptText for a prompt), then e.g. click "
+            "Delete. An arm serves the next dialog of this page's origin once and is dropped when "
+            "the tab navigates. Without action it reports {enabled, armed, recent:[{ts, type, "
+            "message, origin, response, armed}]}, oldest first. enabled=false: the user has not "
+            "turned on 'auto-handle JS dialogs' in the extension popup, so a dialog freezes the "
+            "page until they click it. One already open when handling started is not answered."
         ),
         inputSchema={
             "type": "object",
@@ -616,55 +476,34 @@ TOOLS: list[Tool] = [
                 "action": {
                     "type": "string",
                     "enum": ["accept", "dismiss"],
-                    "description": ("Arm this answer for the tab's NEXT dialog (one-shot)"),
+                    "description": "Answer for the NEXT dialog, once",
                 },
                 "promptText": {
                     "type": "string",
                     "maxLength": 2048,
-                    "description": (
-                        "Text a prompt() receives when accepted (requires action:'accept')"
-                    ),
+                    "description": "Answer to a prompt(); needs action:'accept'",
                 },
-                "limit": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": 20,
-                    "default": 20,
-                    "description": "Max recent entries to return",
-                },
+                "limit": {"type": "integer", "minimum": 1, "maximum": 20, "default": 20},
                 "tabId": _TAB_ID_SCHEMA,
             },
             "additionalProperties": False,
         },
+        annotations=_CAN_LOSE_DATA,
     ),
     Tool(
         name="click",
         description=(
-            "Click an element via DOM .click(). selector can be a CSS selector or a "
-            "@eN ref from snapshot. Refs are more reliable on SPAs. Try this "
-            "first for buttons/links; if the click doesn't register (SPA "
-            "pointer-event routers, canvas or drag-and-drop UIs), escalate to "
-            "mouse_click, which fires a real pointer sequence. Refuses rather "
-            "than reporting a no-op as success when the target cannot receive "
-            "the click at all: element_disabled for a disabled control, including "
-            "one inside a <fieldset disabled> (Chrome dispatches nothing there — satisfy "
-            "whatever enables it, e.g. wait_for it to become enabled, then "
-            "retry), bad_ref/not_found for a node detached from the "
-            "document, and error when the click threw in the page. SVG/MathML "
-            "targets (no .click() of their own) get a dispatched click event. "
-            "If the click opens a NEW TAB (a target=_blank link, a "
-            "window.open), the result carries openedTabs:[{tabId}] — that tab is "
-            "yours to drive, and worth close_tab when you are done with it. "
-            "A zero-size element IS still clicked (a hidden "
-            "<input type=file> is a normal upload pattern) and merely comes "
-            "back flagged hidden:true. waitFor "
-            "polls for the click's effect (panel opened, item selected) in the "
-            "same call."
+            "Click an element (DOM .click()). First choice for buttons and links; if the page "
+            "does not react (pointer-event routers, canvas, drag-and-drop) use mouse_click. @eN "
+            "is more reliable than CSS on SPAs. Fails instead of pretending when nothing could be "
+            "clicked: element_disabled (enable it first), bad_ref/not_found. hidden=true: the "
+            "element has no size but was clicked anyway. openedTabs:[{tabId}]: the click opened "
+            "new tabs, yours to use and close."
         ),
         inputSchema={
             "type": "object",
             "properties": {
-                "selector": {"type": "string"},
+                "selector": _SELECTOR_SCHEMA,
                 "tabId": _TAB_ID_SCHEMA,
                 "waitFor": _WAIT_FOR_SCHEMA,
                 "observe": _OBSERVE_SCHEMA,
@@ -672,45 +511,23 @@ TOOLS: list[Tool] = [
             "required": ["selector"],
             "additionalProperties": False,
         },
+        annotations=_CAN_LOSE_DATA,
     ),
     Tool(
         name="mouse_click",
         description=(
-            "Click via real Input.dispatchMouseEvent as a full pointer "
-            "sequence — hover move, then press and release with human-ish "
-            "delays — so pointer-event routers (React SPAs) that ignore a "
-            "bare press+release accept it. Use this when the regular `click` "
-            "(DOM .click()) doesn't trip pointer-event listeners — common on "
-            "canvas-heavy UIs, drag-and-drop libraries (react-dnd), and "
-            "games. Target is EITHER selector (CSS or @eN ref) OR explicit "
-            "viewport coordinates x+y (CSS px — manual aim from a screenshot "
-            "or hit diagnostics; rejected if outside the viewport). With a "
-            "selector, the click point is auto-aimed: center first, then "
-            "four points toward the corners, picking one where the target "
-            "is actually the topmost element. If every probe point is "
-            "covered by another node (overlay), the click still fires at "
-            "the center and the result reports `covered: true`, a "
-            "`hitTarget` descriptor, and `hitTargetRef` — an @eN ref for "
-            "the covering node, so the agent can click IT directly (the "
-            "covering layer often owns the event handler). button is 'left' "
-            "(default), 'middle', or 'right'. clickCount is 1..3 "
-            "(double/triple click). Allowlist-gated. Refuses zero-size "
-            "elements with `not_visible`."
+            "Click with real mouse events. Use it when `click` has no effect: pointer-event SPAs, "
+            "canvas, drag-and-drop libraries, games. Give EITHER selector (aimed at a point where "
+            "the element is on top) OR x+y in viewport CSS px. covered=true: another element lay "
+            "over the target and got the click; hitTarget describes it and hitTargetRef is its "
+            "@eN. not_visible: the target has no size or stays outside the viewport."
         ),
         inputSchema={
             "type": "object",
             "properties": {
-                "selector": {"type": "string", "description": "CSS selector or @eN ref"},
-                "x": {
-                    "type": "number",
-                    "minimum": 0,
-                    "description": "Viewport X in CSS px (use with y, instead of selector)",
-                },
-                "y": {
-                    "type": "number",
-                    "minimum": 0,
-                    "description": "Viewport Y in CSS px (use with x, instead of selector)",
-                },
+                "selector": _SELECTOR_SCHEMA,
+                "x": {"type": "number", "minimum": 0},
+                "y": {"type": "number", "minimum": 0},
                 "button": {
                     "type": "string",
                     "enum": ["left", "middle", "right"],
@@ -728,83 +545,50 @@ TOOLS: list[Tool] = [
             },
             "additionalProperties": False,
         },
+        annotations=_CAN_LOSE_DATA,
     ),
     Tool(
         name="hover",
         description=(
-            "Hover the pointer over an element/point WITHOUT clicking — a real "
-            "Input.dispatchMouseEvent mouseMoved (the hover step mouse_click "
-            "sends before pressing). Use it for CSS :hover-only dropdown menus, "
-            "tooltips and 'show actions on row hover' UIs that a click would "
-            "dismiss or mis-activate. Target is EITHER selector (CSS or @eN, "
-            "auto-aimed like mouse_click — reports covered/hitTarget/hitTargetRef "
-            "when an overlay sits on top) OR explicit viewport x+y (CSS px, "
-            "rejected if outside the viewport). Pair with waitFor to "
-            "hover-then-wait-for-the-menu in one call, then click the item. "
-            "Strictly weaker than mouse_click: no press/release, nothing is "
-            "activated. NOTE: the :hover state is transient — a synthetic "
-            "mouseMoved holds it only until the next mouse move, so do the "
-            "follow-up action promptly. Allowlist-gated. Returns {ok, tag?, x, "
-            "y, covered?, hitTarget?, hitTargetRef?, wait?}."
+            "Hover the mouse over an element or point without clicking, for :hover menus, "
+            "tooltips and row actions. Give EITHER selector OR x+y in viewport CSS px. Pass "
+            "waitFor for the menu, then click the item promptly: the hover lasts only until the "
+            "next mouse move. covered/hitTarget/hitTargetRef: another element lies on top "
+            "(hitTargetRef is its @eN)."
         ),
         inputSchema={
             "type": "object",
             "properties": {
-                "selector": {"type": "string", "description": "CSS selector or @eN ref"},
-                "x": {
-                    "type": "number",
-                    "minimum": 0,
-                    "description": "Viewport X in CSS px (use with y, instead of selector)",
-                },
-                "y": {
-                    "type": "number",
-                    "minimum": 0,
-                    "description": "Viewport Y in CSS px (use with x, instead of selector)",
-                },
+                "selector": _SELECTOR_SCHEMA,
+                "x": {"type": "number", "minimum": 0},
+                "y": {"type": "number", "minimum": 0},
                 "tabId": _TAB_ID_SCHEMA,
                 "waitFor": _WAIT_FOR_SCHEMA,
                 "observe": _OBSERVE_SCHEMA,
             },
             "additionalProperties": False,
         },
+        annotations=_ACTS,
     ),
     Tool(
         name="fill",
         description=(
-            "Type into an input/textarea/contenteditable. Refuses password fields "
-            "unless allowPassword=true. method='value' (default) sets .value and "
-            "dispatches input/change events, then READS THE VALUE BACK and "
-            "auto-falls-back to insertText if a framework (React-controlled "
-            "inputs) reverted it — so it never silently returns ok:true on an "
-            "empty field; the fallback result carries mode='insertText', "
-            "fallbackFrom='value'. method='insertText' clears the field and types "
-            "through CDP Input.insertText with real input events — force it when "
-            "the app ignores programmatic values or concatenates text (SPA "
-            "editors: Telegram, Slack, draft.js). Both insertText paths read the "
-            "field back afterwards and report applied plus len (the field's length "
-            "after the write, never its contents): 'yes' = your text is in there; "
-            "'no' = the field is EMPTY, nothing landed, so retry differently; "
-            "'unclear' = UNVERIFIED — the field has content that isn't literally "
-            "your text, and len says which way to read that. len < what you sent "
-            "means characters were DROPPED (a maxlength or a filter) — treat it as "
-            "a failure and check with get_state/read_text. len >= what you sent "
-            "means it was most likely reformatted in place (an input mask like "
-            "'+7 (912) 345-67-89'), where the fill did work — confirm before "
-            "relying on it, but do not blindly retype. The read-back is skipped "
-            "when allowPassword=true or the value is empty, and absent entirely if "
-            "the probe could not run. Typing is bound to the TARGET: if focus is "
-            "not on the field you named, fill refuses before typing "
-            "(not_focusable); if the page moves focus while the text goes in, "
-            "the insert is cancelled or reported (focus_moved — check the page "
-            "before retrying). A frame is not a field: fill on an <iframe> works "
-            "only when its whole document is an editor (contenteditable body or "
-            "designMode) on an allowlisted origin; any other frame, including an "
-            "out-of-process one, is refused (wrong_element)."
+            "Fill an input, textarea or contenteditable with text, replacing its content. "
+            "Password fields are refused unless allowPassword=true. method 'value' (default) sets "
+            "the value and falls back to typing if the page reverts it (fallbackFrom='value'); "
+            "use 'insertText' when an editor ignores or concatenates text (Telegram, Slack, "
+            "draft.js). Typed text is read back as applied (absent if not checked), with len = "
+            "the field's length: 'yes' it is there; 'no' the field is EMPTY, try another way; "
+            "'unclear' the content differs from your text: len shorter than sent means characters "
+            "were dropped (failed), otherwise an input mask probably reformatted it, so check "
+            "before retyping. focus_moved: the page moved focus meanwhile, check before retrying. "
+            "An iframe is refused (wrong_element) unless its whole document is an editor on an "
+            "allowlisted origin."
         ),
         inputSchema={
             "type": "object",
             "properties": {
-                "selector": {"type": "string"},
+                "selector": _SELECTOR_SCHEMA,
                 "value": {"type": "string"},
                 "method": {
                     "type": "string",
@@ -819,58 +603,40 @@ TOOLS: list[Tool] = [
             "required": ["selector", "value"],
             "additionalProperties": False,
         },
+        annotations=_CAN_LOSE_DATA,
     ),
     Tool(
         name="select_option",
         description=(
-            "Set the value of a NATIVE <select> dropdown (single or multiple) "
-            "WITHOUT opening the OS popup — it sets the selection in the DOM and "
-            "fires input+change. Use this for <select>: the OS dropdown popup is "
-            "drawn by the operating system, not the page, so it cannot be driven "
-            "via clicks/keys (keys are ignored, Escape just closes it); this is "
-            "the reliable path. selector is a CSS selector or @eN ref. Give "
-            "EXACTLY ONE of: value (option value), label (visible option text, "
-            "trimmed), or index (0-based). Pass an array for <select multiple> "
-            "(e.g. value=['a','c']); a single string/int selects one. Errors: "
-            "wrong_element when the target is not a real <select> — custom JS "
-            "comboboxes (react-select, MUI, Radix) live in the DOM, so open them "
-            "with click/mouse_click and pick the option with click (find/reveal "
-            "locate it) instead; not_found lists the available options; bad_args "
-            "for a disabled option/select or an array against a single-select. "
-            "waitFor polls after the change lands. Returns {ok, tag, multiple, "
-            "selected:[{index,value,label}], applied, wait?}. `selected` is what the "
-            "element ACTUALLY holds after the change events, read back rather than "
-            "echoed from the request, and `applied` says how to read it: 'yes' the "
-            "element holds what you asked for; 'no' the page overrode it — `selected` "
-            "is what it chose instead, so re-check your assumption rather than "
-            "retrying blindly; 'unclear' the node was replaced right after the write "
-            "(a re-render), so nothing is claimed and `selected` echoes the request. "
-            "A framework that reverts a tick LATER is not caught here — that shows up "
-            "on your next get_state/snapshot."
+            "Select an option of a native <select> dropdown; its popup cannot be driven by clicks "
+            "or keys. Give EXACTLY ONE of value, label (visible text) or index; an array for "
+            "<select multiple>. wrong_element: a custom combobox (react-select, MUI); open it "
+            "with click and click the option. not_found lists the available options. Returns {ok, "
+            "selected:[{index, value, label}], applied, ...}, selected being what the element "
+            "holds afterwards. applied: 'yes'; 'no' the page chose something else, do not blindly "
+            "retry; 'unclear' re-rendered, check with get_state. A later revert by the page is "
+            "not detected."
         ),
         inputSchema={
             "type": "object",
             "properties": {
-                "selector": {
-                    "type": "string",
-                    "description": "CSS selector or @eN ref of the <select>",
-                },
+                "selector": _SELECTOR_SCHEMA,
                 "value": {
-                    "description": "option.value to select; array for <select multiple>",
+                    "description": "The option's value attribute",
                     "oneOf": [
                         {"type": "string"},
                         {"type": "array", "items": {"type": "string"}},
                     ],
                 },
                 "label": {
-                    "description": "visible option text to select; array for <select multiple>",
+                    "description": "The option's visible text",
                     "oneOf": [
                         {"type": "string"},
                         {"type": "array", "items": {"type": "string"}},
                     ],
                 },
                 "index": {
-                    "description": "0-based option index; array for <select multiple>",
+                    "description": "0-based",
                     "oneOf": [
                         {"type": "integer", "minimum": 0},
                         {"type": "array", "items": {"type": "integer", "minimum": 0}},
@@ -883,26 +649,17 @@ TOOLS: list[Tool] = [
             "required": ["selector"],
             "additionalProperties": False,
         },
+        annotations=_CAN_LOSE_DATA,
     ),
     Tool(
         name="key_type",
         description=(
-            "Types into whatever element currently HAS FOCUS — it takes no "
-            "selector and does not move focus. To put text in a named field use "
-            "`fill`, which targets the element and checks its type first; reach "
-            "for key_type only for an editor you have already focused (a click, "
-            "or a fill that landed there). Inserts raw text via CDP "
-            "Input.insertText, so no key events fire — use send_keys for "
-            "Enter/Escape/shortcuts. Refuses when focus is on <input "
-            "type=password> — pass allowPassword=true to override (mirrors "
-            "`fill`'s gate, since keystrokes would otherwise bypass it once the "
-            "password field has focus). Also refuses with no_editable_focus when "
-            "NOTHING that can hold text is focused (a read-only or disabled field "
-            "counts: it takes focus, not text) — after a navigate focus sits "
-            "on <body>, where an insert lands nowhere and the call would "
-            "otherwise report success for a no-op; click the field first, or use "
-            "fill. waitFor polls for the typing's effect "
-            "(an autocomplete list, a validation message) in the same call."
+            "Type text into whatever element HAS FOCUS; no selector, focus does not move. "
+            "For a named field use `fill`; use this only in an editor you have already "
+            "clicked into. No key events fire: for Enter, Escape or shortcuts use "
+            "send_keys. Refused on a focused password field unless allowPassword=true, and "
+            "with no_editable_focus when nothing focused can take text (after a navigate "
+            "nothing is; a read-only field counts too)."
         ),
         inputSchema={
             "type": "object",
@@ -916,20 +673,15 @@ TOOLS: list[Tool] = [
             "required": ["text"],
             "additionalProperties": False,
         },
+        annotations=_CAN_LOSE_DATA,
     ),
     Tool(
         name="send_keys",
         description=(
-            "Dispatch key events to whatever element currently HAS FOCUS — it "
-            "takes no selector. Use it for keystrokes with no element target: "
-            "Enter to submit, Escape to dismiss, Tab to move on, shortcuts. To "
-            "write text into a named field use `fill` instead. Examples: "
-            "'Enter', 'Escape', 'Mod+A' (Cmd on macOS, Ctrl elsewhere), "
-            "'Shift+Tab', 'Enter Escape' (multiple, space-separated). Refuses "
-            "when focus is on <input type=password> — pass allowPassword=true to "
-            "override. waitFor polls for what the keystroke triggered (search "
-            "results, a submitted form's next page) in the same call — prefer it "
-            "over following send_keys with a separate wait_for."
+            "Press keys or shortcuts on whatever element HAS FOCUS; no selector. keys: 'Enter', "
+            "'Mod+A' (Cmd on macOS, Ctrl elsewhere), 'Shift+Tab'; several separated by spaces: "
+            "'Enter Escape'. To put text in a field use `fill`. Refused on a focused password "
+            "field unless allowPassword=true."
         ),
         inputSchema={
             "type": "object",
@@ -943,44 +695,32 @@ TOOLS: list[Tool] = [
             "required": ["keys"],
             "additionalProperties": False,
         },
+        annotations=_CAN_LOSE_DATA,
     ),
     Tool(
         name="screenshot",
         description=(
-            "Take a screenshot of the viewport, returned as a native MCP image "
-            "block (rendered directly — no base64 handling needed). format is "
-            "'png' (default) or 'jpeg' (smaller; quality 1-100, default 80). "
-            "maxWidth downscales so the returned IMAGE is at most that many "
-            "pixels wide (e.g. 800) — it accounts for the display's device pixel "
-            "ratio and for any set_viewport emulation, so it bounds the payload "
-            "directly. region={x,y,width,height} crops to a "
-            "viewport-relative CSS-px rectangle (getBoundingClientRect "
-            "coordinates); it is intersected with the viewport. In broker mode "
-            "your tabs live in an unfocused window of their own, so screenshot "
-            "makes the target tab the active tab OF THAT WINDOW before capturing "
-            "— which costs the user no focus at all — and captures normally. If "
-            "the tab still can't produce a frame (window fully occluded or "
-            "minimised, display asleep) the call fails with `tab_not_visible` "
-            "after a short deadline rather than hanging; snapshot/read_text need "
-            "no frame and print_to_pdf renders a hidden tab. bringToFront=true "
-            "really does foreground the tab and its window and is refused in "
-            "broker mode (`bringtofront_forbidden`). Prefer snapshot/read_text "
-            "for understanding page structure."
+            "Take a screenshot of the viewport, returned as an image. Only for how the page "
+            "LOOKS; otherwise snapshot, find or read_text. Set maxWidth (e.g. 800) to keep the "
+            "image small, or region to crop. tab_not_visible: the window is covered or minimised, "
+            "or the display is asleep; read_text, snapshot and print_to_pdf still work. "
+            "bringToFront=true takes the user's focus; broker mode refuses it."
         ),
         inputSchema={
             "type": "object",
             "properties": {
                 "format": {"type": "string", "enum": ["png", "jpeg"], "default": "png"},
-                "quality": {"type": "integer", "minimum": 1, "maximum": 100},
-                "bringToFront": {
-                    "type": "boolean",
-                    "default": False,
-                    "description": "Activate the tab before capturing (steals focus)",
+                "quality": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 100,
+                    "description": "jpeg only; default 80",
                 },
+                "bringToFront": {"type": "boolean", "default": False},
                 "maxWidth": {
                     "type": "integer",
                     "minimum": 16,
-                    "description": "Downscale so the returned image is at most this many px wide",
+                    "description": "Max width of the returned image in its own pixels",
                 },
                 "region": {
                     "type": "object",
@@ -992,48 +732,31 @@ TOOLS: list[Tool] = [
                     },
                     "required": ["x", "y", "width", "height"],
                     "additionalProperties": False,
-                    "description": "Viewport-relative crop rectangle in CSS px",
+                    "description": "Crop, in viewport CSS px",
                 },
                 "tabId": _TAB_ID_SCHEMA,
             },
             "additionalProperties": False,
         },
+        # Not read-only: it makes the tab the active one of its agent window (the
+        # page sees that as a visibility change), and bringToFront takes the
+        # user's focus. Two at once in one window would also fight over which tab
+        # is active.
+        annotations=_ACTS,
     ),
     Tool(
         name="set_viewport",
         description=(
-            "Emulate a device viewport for ONE tab — DevTools device mode, not a "
-            "window resize, so it disturbs neither the human's windows nor the "
-            "session's other tabs, works in broker mode's unfocused window, and can "
-            "produce a device pixel ratio and mobile <meta viewport> handling no "
-            "window size can. preset: mobile-small (375x667), mobile (393x852), "
-            "mobile-large (412x915), tablet (820x1180), desktop (1280x800), "
-            "desktop-wide (1920x1080) — named by BREAKPOINT, not by device. Or give "
-            "width+height in CSS px. Optional deviceScaleFactor (<=3), mobile, touch, "
-            "orientation ('portrait'/'landscape' orients the size you gave). "
-            "mobile:true is what makes the page honour its <meta name=viewport>; "
-            "touch:true is what makes (pointer:coarse)/(hover:none)/ontouchstart "
-            "match — both are real layout inputs. The mobile presets also present a "
-            "mobile Chrome user agent with matching client hints (mobileUserAgent:false "
-            "opts out), because a server that branches on the UA would otherwise send "
-            "its desktop bundle and you would measure that — so SET IT BEFORE "
-            "navigating (or reload after), since the UA and the mobile flag decide "
-            "what the server sends and how the page's load-time JS branches. The "
-            "override survives navigate/reload on this tab until reset:true, the tab "
-            "closes, or the bridge detaches; a NEW tab starts unemulated. touch:true "
-            "is feature detection only — mouse_click/hover still dispatch real mouse "
-            "events, never taps. reset:true (alone) "
-            "restores the real viewport; NO arguments reads what the page currently "
-            "sees. Every set is a complete statement of the UA — a desktop preset "
-            "clears a mobile one. Bounded at 4096 px/side, dpr<=3, 4096^2 device px "
-            "(the emulated size x dpr IS a later screenshot's pixel size). Reports the "
-            "PAGE's reading, not your request, plus a note when the page's own <meta "
-            "viewport> sets the layout width; the dimensions live under `page` "
-            "({mode, requested?, page:{width, height, deviceScaleFactor, screenWidth, "
-            "screenHeight, orientation, touch, maxTouchPoints, userAgent}, note?}). "
-            "Invalidates @eN refs — a breakpoint "
-            "change remounts DOM. Structured CDP only, no evaluate flag. Domain must "
-            "be in allowlist."
+            "Emulate a device viewport (mobile, tablet, desktop) in one tab to check responsive "
+            "layouts, without resizing windows. preset: mobile-small 375x667, mobile 393x852, "
+            "mobile-large 412x915, tablet 820x1180, desktop 1280x800, desktop-wide 1920x1080; or "
+            "width+height. SET IT BEFORE navigating, or reload after: the server and the page's "
+            "load-time JS branch on it. It holds for this tab until reset:true (pass alone); a "
+            "new tab starts without it. No arguments = read the current state. mobile honours the "
+            "page's <meta viewport>; touch affects detection only, clicks stay mouse events. "
+            "width x height x deviceScaleFactor^2 is at most 4096^2. Returns {mode, page, note?}: "
+            "page is what the page itself reports, note explains a width it set. Earlier @eN are "
+            "dead."
         ),
         inputSchema={
             "type": "object",
@@ -1048,81 +771,61 @@ TOOLS: list[Tool] = [
                         "desktop",
                         "desktop-wide",
                     ],
-                    "description": "Named starting point; width/height/etc override its fields",
+                    "description": "The other arguments override its fields",
                 },
                 "width": {
                     "type": "integer",
                     "minimum": 50,
                     "maximum": 4096,
-                    "description": "Viewport width in CSS px (give height too)",
+                    "description": "CSS px, with height",
                 },
                 "height": {
                     "type": "integer",
                     "minimum": 50,
                     "maximum": 4096,
-                    "description": "Viewport height in CSS px (give width too)",
+                    "description": "CSS px, with width",
                 },
                 "deviceScaleFactor": {
                     "type": "number",
                     "exclusiveMinimum": 0,
                     "maximum": 3,
-                    "description": "Device pixel ratio (default 1, or the preset's)",
+                    "description": "Default 1, or the preset's",
                 },
-                "mobile": {
-                    "type": "boolean",
-                    "description": "Emulate a mobile device (viewport-meta handling, UA-CSS)",
-                },
-                "touch": {
-                    "type": "boolean",
-                    "description": "Report a touchscreen: ontouchstart, pointer:coarse, hover:none",
-                },
+                "mobile": {"type": "boolean"},
+                "touch": {"type": "boolean"},
                 "orientation": {
                     "type": "string",
                     "enum": ["portrait", "landscape"],
-                    "description": "Orient the size (swaps width/height as needed)",
+                    "description": "Swaps width/height if needed",
                 },
                 "mobileUserAgent": {
                     "type": "boolean",
                     "description": (
-                        "Also present a mobile Chrome UA + UA client hints "
-                        "(default: on for the mobile/tablet presets and when mobile=true)"
+                        "Send a mobile Chrome user agent (default: on for mobile/tablet "
+                        "presets and mobile=true)"
                     ),
                 },
-                "reset": {
-                    "type": "boolean",
-                    "description": "Drop the override and restore the real viewport (pass alone)",
-                },
+                "reset": {"type": "boolean"},
                 "tabId": _TAB_ID_SCHEMA,
             },
             "additionalProperties": False,
         },
+        annotations=_ACTS,
     ),
     Tool(
         name="print_to_pdf",
         description=(
-            "Render the page to a PDF and save it into the download sandbox "
-            "(~/Downloads/sallyport/, or SALLYPORT_DOWNLOAD_DIR); returns "
-            "{path, size, filename, renamedFrom?} (an existing file is never overwritten — "
-            "a taken name becomes report-1.pdf and `filename` says which was written) "
-            "— the PDF bytes never enter the model "
-            "context. filename is optional (default print-<UTC timestamp>.pdf) "
-            "and must be a single name with no path separators. landscape, "
-            "printBackground (default true) and scale (0.1-2, default 1) map "
-            "to Page.printToPDF. Works on hidden tabs — unlike screenshot, no "
-            "rendered frame is needed — so broker-mode background agent tabs "
-            "are printable. Allowlist-gated; no evaluate opt-in needed. Fails "
-            "with pdf_too_large when the PDF would exceed the bridge frame "
-            "cap (~9 MiB binary)."
+            "Save the page as a PDF file in ~/Downloads/sallyport/ (or "
+            "SALLYPORT_DOWNLOAD_DIR). Works on a hidden tab. Returns {path, size, filename, "
+            "renamedFrom?}, not the content; an existing file is never overwritten, so use "
+            "the returned filename. pdf_too_large: over ~9 MiB."
         ),
         inputSchema={
             "type": "object",
             "properties": {
                 "filename": {
                     "type": "string",
-                    "description": (
-                        "Output filename inside the download sandbox (single "
-                        "component; default print-<UTC timestamp>.pdf)"
-                    ),
+                    "description": "Single name, no path; default print-<UTC timestamp>.pdf",
                 },
                 "landscape": {"type": "boolean", "default": False},
                 "printBackground": {"type": "boolean", "default": True},
@@ -1131,105 +834,48 @@ TOOLS: list[Tool] = [
             },
             "additionalProperties": False,
         },
+        annotations=_ACTS,
     ),
     Tool(
         name="wait_for",
         description=(
-            "Wait until a CSS selector (or @eN ref) is present AND visible, "
-            "and/or until the page's rendered text (innerText) contains a substring — the "
-            "replacement for blind sleeps between actions. absent=true inverts "
-            "both: wait until the selector/text is GONE (spinner finished, "
-            "modal closed). A CSS selector counts as present if ANY of its matches "
-            "is laid out, and as gone only when NONE is (visible = a non-zero "
-            "layout box, so visibility:hidden and opacity:0 still count as "
-            "visible — for a fade, wait for a state class such as .modal.show "
-            "with absent=true). found=true does not "
-            "mean the FIRST match (the one click/fill/get_state act on) is "
-            "visible. A malformed selector fails at once with bad_args. Polls "
-            "every 250 ms up to timeoutMs (default 10000, "
-            "capped at 30000, and at what is left of the call's ~50 s budget — "
-            "budgetLimited=true when that cut it). At least one of selector/text "
-            "is required; if "
-            "both are given, both must hold. Returns {found, elapsedMs, "
-            "reason?}; a timeout returns found=false (reason='timeout') rather "
-            "than an error. The allowlist is re-checked on every poll, not just "
-            "at the start: if the page navigates off it while waiting (an SSO "
-            "bounce, or the click you just made following a link off-site) the "
-            "wait stops with domain_not_allowed instead of quietly polling a "
-            "page you may not read. NOTE: when the "
-            "wait directly follows a navigate/click/mouse_click/fill, pass "
-            "waitFor on that call instead — one round-trip less. Domain must "
-            "be in allowlist."
+            "Wait until an element is visible and/or text appears, or with absent=true until it "
+            "is gone (spinner, modal). Right after an action use its waitFor instead: one call "
+            "less. Give selector and/or text (both must hold), or quietMs alone to wait until the "
+            "DOM stops changing (not with absent). A CSS selector is present if ANY match is laid "
+            "out, gone only when NONE is; so the first match, which click and fill use, may still "
+            "be hidden. Transparent or visibility:hidden counts as visible: for a fade wait on a "
+            "state class (.modal.show). Returns {found, elapsedMs, reason?, matchedText?}; "
+            "found=false is not an error. reason: timeout, or quiet = no DOM change for quietMs, "
+            "so waiting longer will hardly help. budgetLimited=true: cut short by the call's ~50 "
+            "s total. Fails with bad_args on malformed CSS and domain_not_allowed if the page "
+            "leaves the allowlist meanwhile."
         ),
         inputSchema={
             "type": "object",
-            "properties": {
-                "selector": {"type": "string", "description": "CSS selector or @eN ref"},
-                "text": {
-                    "type": "string",
-                    "description": (
-                        "Substring of the page's RENDERED text "
-                        "(innerText; not script or hidden source)"
-                    ),
-                },
-                "timeoutMs": {
-                    "type": "integer",
-                    "minimum": 0,
-                    "maximum": 30000,
-                    "default": 10000,
-                },
-                "absent": {
-                    "type": "boolean",
-                    "default": False,
-                    "description": "Wait until GONE instead of present",
-                },
-                "tabId": _TAB_ID_SCHEMA,
-            },
+            "properties": {**_WAIT_PROPERTIES, "tabId": _TAB_ID_SCHEMA},
             "additionalProperties": False,
         },
+        annotations=_READS,
     ),
     Tool(
         name="reveal",
         description=(
-            "Scroll a virtualized container and re-snapshot until a target "
-            "element appears (gets an @eN), so off-screen list items become "
-            "actionable. container is the scrollport (CSS selector — more "
-            "robust than @eN across re-renders). The target predicate is the "
-            "same as find (role/name/nameExact/value). Scrolls in direction "
-            "('down' default / 'up') up to maxSteps (<=40) or timeoutMs "
-            "(<=30000, and within the call's ~50 s budget — budgetLimited=true "
-            "when that cut it), whichever comes first. Terminates on: found, stall "
-            "(reached the end), max_steps, or timeout. container must be the "
-            "element that SCROLLS; between steps reveal waits for that "
-            "element's subtree to stop changing (~0.5-1.5 s), so DOM churn "
-            "elsewhere on the page does not slow it, and a step that reaches "
-            "the end waits on the whole page for the next batch to load. "
-            "Returns {found, matches?, "
-            "steps, reason?, source?} (source only on the found path), where the "
-            "returned url is the page actually read on the final pass. The "
-            "allowlist is re-checked before every pass, so a page that navigates "
-            "away mid-scroll fails with domain_not_allowed rather than having "
-            "its content returned. NOTE: this "
-            "scrolls the page. Structured CDP only (fixed scroll probe), no "
-            "evaluate flag. Domain must be in allowlist."
+            "Scroll a virtualized list until a target element appears and gets an @eN. container "
+            "is the element that SCROLLS (a CSS selector is more robust than @eN); the target is "
+            "given as in find (role/name/nameExact/value). Returns {found, matches?, steps, "
+            "reason?}; reason: stall (reached the end), max_steps, timeout. Each step takes "
+            "~0.5-1.5 s, so raise timeoutMs for a long list; budgetLimited=true: cut short by the "
+            "call's ~50 s total. Kills the tab's earlier @eN."
         ),
         inputSchema={
             "type": "object",
             "properties": {
-                "container": {
-                    "type": "string",
-                    "description": "CSS selector or @eN of the scroll container",
-                },
-                "role": {
-                    "oneOf": [
-                        {"type": "string"},
-                        {"type": "array", "items": {"type": "string"}},
-                    ],
-                    "description": "Target role (string) or list of roles (match any one)",
-                },
-                "name": {"type": "string", "description": "Target accessible name/label substring"},
+                "container": _SELECTOR_SCHEMA,
+                "role": _ROLE_SCHEMA,
+                "name": {"type": "string"},
                 "nameExact": {"type": "boolean", "default": False},
-                "value": {"type": "string", "description": "Substring of the target's value"},
+                "value": {"type": "string"},
                 "direction": {
                     "type": "string",
                     "enum": ["down", "up"],
@@ -1252,79 +898,49 @@ TOOLS: list[Tool] = [
             "required": ["container"],
             "additionalProperties": False,
         },
+        annotations=_ACTS,
     ),
     Tool(
         name="scroll",
         description=(
-            "Deterministic scrolling — the predicate-less companion to reveal "
-            "(which only scrolls while hunting a target and stops on match). Two "
-            "modes. (1) Bring an element into view: pass selector (CSS or @eN) "
-            "with no dx/dy/to — scrollIntoView({block:'center'}); returns "
-            "{mode:'into_view', x, y}. (2) Scroll the page, or a container if "
-            "selector is given, by a delta or to an edge: dx/dy are CSS-px "
-            "deltas (negative = left/up), OR to='top'|'bottom' jumps to the "
-            "edge (don't combine to with dx/dy). Use it to trigger lazy-load / "
-            "infinite-scroll feeds (page down repeatedly) — the result "
-            "{mode, x, y, scrollHeight, atBottom} tells you when you've "
-            "bottomed out so the loop can stop, and waitFor polls for the newly "
-            "loaded content in the same call so a harvest loop costs one call "
-            "per screenful instead of two; with waitFor, x/y/scrollHeight/atBottom "
-            "are re-read AFTER the wait, so a feed that grew is not reported as "
-            "bottomed out. Structured CDP only (fixed "
-            "scroll probe), no evaluate flag. Domain must be in allowlist."
+            "Scroll the page or a container, or bring an element into view. selector alone: bring "
+            "that element into view. dx/dy (CSS px, negative = left/up) or to='top'|'bottom' (not "
+            "both): scroll the page, or the selector's element if given. Returns {mode, x, y, "
+            "scrollHeight, atBottom} (into view: {mode, x, y}). For an infinite feed repeat with "
+            "waitFor for the new items until atBottom; the values are read after the wait. To "
+            "hunt for one item in a virtualized list use reveal."
         ),
         inputSchema={
             "type": "object",
             "properties": {
                 "selector": {
                     "type": "string",
-                    "description": "Element to bring into view, or the container to scroll",
+                    "description": "Element to show, or container to scroll (CSS or @eN)",
                 },
-                "dx": {"type": "number", "description": "Horizontal scroll delta in CSS px (±)"},
-                "dy": {"type": "number", "description": "Vertical scroll delta in CSS px (±)"},
-                "to": {
-                    "type": "string",
-                    "enum": ["top", "bottom"],
-                    "description": "Jump to an edge instead of a delta",
-                },
+                "dx": {"type": "number"},
+                "dy": {"type": "number"},
+                "to": {"type": "string", "enum": ["top", "bottom"]},
                 "tabId": _TAB_ID_SCHEMA,
                 "waitFor": _WAIT_FOR_SCHEMA,
                 "observe": _OBSERVE_SCHEMA,
             },
             "additionalProperties": False,
         },
+        annotations=_ACTS,
     ),
     Tool(
         name="find",
         description=(
-            "Semantic locator: snapshot the page and return @eN refs of "
-            "interactive elements matching a predicate, instead of guessing CSS "
-            "against hashed SPA classnames. Give any of: role (a string, or a "
-            "list = match any one), name (substring; nameExact=true for an "
-            "exact case-insensitive match), value (substring). Results are "
-            "ranked (exact-name first) and capped by limit. Returns {source, "
-            "matches:[{ref,role,name,value,type,score}], total, truncated?} "
-            "(truncated set when the snapshot was capped). Empty matches is a "
-            "normal not-found, not an error. "
-            "Locating SEVERAL controls is one intention, not several: pass "
-            "queries:[{role,name,…,limit?}, …] (up to 10) and get "
-            "{source, results:[{query, matches, total}]} back from ONE call and "
-            "ONE tree walk — three separate finds cost three model turns and "
-            "three walks for the same answer. "
-            "timeoutMs (default 0 = answer from one snapshot) polls until EVERY "
-            "query has matched or the deadline passes, for the 'it has not "
-            "rendered yet' case where you would otherwise wait_for a selector you "
-            "do not have; the result then carries elapsedMs (and budgetLimited=true "
-            "if the call's ~50 s budget cut the poll; a tick that loses its page to "
-            "a navigation is skipped, not fatal). Because the condition "
-            "is every query, do NOT put a predicate you expect to find nothing "
-            "into a batch with timeoutMs — it would wait out the whole deadline; "
-            "use wait_for with absent:true to assert something is gone. Each tick "
-            "is a whole accessibility tree, so it polls twice a second, not four "
-            "times. "
-            "The match runs in the extension "
-            "over the snapshot — no page JS, no evaluate flag. Domain must be "
-            "in allowlist."
+            "Find interactive elements by role, name or value and get their @eN refs, instead of "
+            "guessing CSS or taking a snapshot. Matching ignores case; all given fields must "
+            "match; best match first. Returns {source, matches:[{ref, role, name, value, type, "
+            "score}], total, truncated?}; no matches is not an error. truncated: the page was too "
+            "big, some may be missing. Plain text is not searched: use read_text, or wait_for "
+            "text. Each find kills the tab's earlier @eN, so locate several elements with ONE "
+            "call: queries:[{role, name, ...}, ...] returns results:[{query, matches, total}]. "
+            "timeoutMs polls until EVERY query matches, for elements not rendered yet, so leave "
+            "out a query you expect to find nothing (for gone use wait_for absent:true). "
+            "budgetLimited=true: cut short by the call's ~50 s total."
         ),
         inputSchema={
             "type": "object",
@@ -1333,21 +949,11 @@ TOOLS: list[Tool] = [
                     "type": "array",
                     "minItems": 1,
                     "maxItems": 10,
-                    "description": (
-                        "Batch of predicates to locate in one call and one tree walk; "
-                        "each entry takes the same role/name/nameExact/value/limit as "
-                        "the single form. Mutually exclusive with the top-level "
-                        "role/name/nameExact/value — passing both is bad_args"
-                    ),
+                    "description": "Several searches at once; not with top-level role/name/value",
                     "items": {
                         "type": "object",
                         "properties": {
-                            "role": {
-                                "oneOf": [
-                                    {"type": "string"},
-                                    {"type": "array", "items": {"type": "string"}},
-                                ]
-                            },
+                            "role": _ROLE_SCHEMA,
                             "name": {"type": "string"},
                             "nameExact": {"type": "boolean", "default": False},
                             "value": {"type": "string"},
@@ -1366,21 +972,12 @@ TOOLS: list[Tool] = [
                     "minimum": 0,
                     "maximum": 30000,
                     "default": 0,
-                    "description": (
-                        "Poll until every query matches, or this deadline. 0 answers "
-                        "from a single snapshot"
-                    ),
+                    "description": "0 = look once",
                 },
-                "role": {
-                    "oneOf": [
-                        {"type": "string"},
-                        {"type": "array", "items": {"type": "string"}},
-                    ],
-                    "description": "Role to match (string), or a list of roles (match any one)",
-                },
-                "name": {"type": "string", "description": "Accessible name/label substring"},
+                "role": {**_ROLE_SCHEMA, "description": "List = any of them"},
+                "name": {"type": "string", "description": "Substring of the accessible name"},
                 "nameExact": {"type": "boolean", "default": False},
-                "value": {"type": "string", "description": "Substring of the element's value"},
+                "value": {"type": "string", "description": "Substring of the value"},
                 "mode": {
                     "type": "string",
                     "enum": ["auto", "a11y", "dom"],
@@ -1391,34 +988,18 @@ TOOLS: list[Tool] = [
             },
             "additionalProperties": False,
         },
+        annotations=_READS,
     ),
     Tool(
         name="settle",
         description=(
-            "Wait until the top-level document has no child, text or attribute "
-            "mutations for stableMs — the adaptive replacement for a blind "
-            "sleep after an action on a busy SPA. Use this when you have NO "
-            "concrete thing to wait for; when you do (a selector appearing, a "
-            "spinner leaving, text showing up), wait_for is a sharper signal. "
-            "Tracks mutations between polls, including equal-length edits. "
-            "Does not track iframe/shadow-root contents, CSS animations or network activity. "
-            "A navigation during the wait restarts it on the new page. "
-            "Polls every 250 ms up to "
-            "timeoutMs (capped at 30000, and at what is left of the call's ~50 s "
-            "budget — budgetLimited=true when that cut it, and reason='budget' when "
-            "too little was left to fit the window at all: nothing was measured, "
-            "the page is not known to be busy); stableMs is capped at "
-            "10000, and "
-            "timeoutMs must leave room for it (at least max(stableMs, 250) + "
-            "250 ms): an explicit timeoutMs too short is bad_args, a defaulted "
-            "one is stretched. Returns "
-            "{settled, elapsedMs}. A page that never quiesces (live feed, a "
-            "script rewriting text or attributes), or whose probe never yields a reading, returns "
-            "settled=false at the cap — not an error; a page that navigates off the "
-            "allowlist mid-wait stops with domain_not_allowed (the allowlist is "
-            "re-checked every poll). Structured CDP only (fixed "
-            "quiescence probe), no evaluate flag needed. Domain must be in "
-            "allowlist."
+            "Wait until the page stops changing: no DOM mutation for stableMs. Use it only when "
+            "there is NOTHING concrete to wait for (else wait_for); right after an action, "
+            "waitFor:{quietMs} on that action saves this call. It does not see iframes, shadow "
+            "roots, CSS animations or network activity. Returns {settled, elapsedMs}. "
+            "settled=false is not an error: the page never went quiet (a live feed, a ticking "
+            "clock), or with reason='budget' too little of the call's ~50 s was left to measure. "
+            "An explicit timeoutMs must be at least max(stableMs, 250) + 250."
         ),
         inputSchema={
             "type": "object",
@@ -1428,7 +1009,6 @@ TOOLS: list[Tool] = [
                     "minimum": 0,
                     "maximum": 10000,
                     "default": 500,
-                    "description": "Window of no DOM change required to call it settled",
                 },
                 "timeoutMs": {
                     "type": "integer",
@@ -1440,15 +1020,18 @@ TOOLS: list[Tool] = [
             },
             "additionalProperties": False,
         },
+        annotations=_READS,
     ),
     Tool(
         name="evaluate",
         description=(
-            "Run arbitrary JavaScript in the page context. REQUIRES the domain to have "
-            "evaluate explicitly enabled in the extension allowlist; otherwise fails "
-            "with evaluate_not_allowed. Use sparingly — prefer click/fill/read_text. "
-            "A promise that never settles is cut off at the call's ~50 s budget "
-            "(evaluate_timeout), freeing the tab."
+            "Run JavaScript in the page and return {type, value} of its last expression; a "
+            "promise is awaited. Works only on domains where the user enabled evaluate "
+            "(evaluate_not_allowed otherwise): prefer find, read_text, click, fill, "
+            "network_tail, fetch_in_page. Do not start with a setTimeout sleep: put waitFor "
+            "on the preceding action. For await or return wrap the code: (async () => "
+            "{...})(). The value must be JSON-serialisable. evaluate_timeout: the promise "
+            "did not settle within ~50 s."
         ),
         inputSchema={
             "type": "object",
@@ -1459,37 +1042,19 @@ TOOLS: list[Tool] = [
             "required": ["code"],
             "additionalProperties": False,
         },
+        annotations=_CAN_LOSE_DATA,
     ),
     Tool(
         name="fetch_in_page",
         description=(
-            "Run fetch() from the page's JS context, with its cookies/auth (a response "
-            "that never finishes — a stream, a long-poll — is aborted at the call's "
-            "~50 s budget as fetch_timeout, freeing the tab). Use this "
-            "to download image/binary URLs you found via snapshot or evaluate "
-            "(e.g. card photos from a logged-in 2gis session), or to issue a "
-            "fresh request. To read a response the page ALREADY fetched "
-            "(canvas-dashboard data), use network_tail instead — no re-issue, "
-            "and it works when a signed request can't be replayed. The page's host must "
-            "be in the allowlist; does NOT require the per-domain evaluate flag "
-            "because the function body is fixed (only URL/method/headers/body are "
-            "interpolated). Returns {status, contentType, headers, mode, data} where "
-            "mode is 'text' for text/json/html/xml content-types or 'base64' otherwise. "
-            "Pass saveAs=<filename> to write the body straight into the download "
-            "sandbox (~/Downloads/sallyport/) instead: the result becomes "
-            "{status, contentType, mode, path, size, filename, renamedFrom?} with NO data "
-            "field, so "
-            "a multi-MB image or archive never enters your context — where it would "
-            "cost you tokens on every later turn for bytes you cannot read anyway. "
-            "Use saveAs whenever the body is binary or you only need the file (to "
-            "`upload` it, or to hand the user a path); it also replaces the old "
-            "fetch_in_page → save_to_file pair with one call, and it defaults "
-            "returnAs to 'base64' so the bytes reach disk unchanged (the text path "
-            "would UTF-8-decode them, which is lossy for anything binary). Omit it "
-            "when you actually need to READ the response (JSON, HTML). Bodies over "
-            "9 MiB fail with fetch_too_large — saveAs does NOT raise that ceiling, "
-            "because the body still crosses the bridge before the daemon writes it; "
-            "fetch a smaller asset or use a Range header."
+            "Fetch a URL from inside the page, with its cookies and login: download an image or "
+            "file, or call an API. The PAGE's host must be allowlisted. For a response the page "
+            "has already received use network_tail. saveAs=<filename> writes the body to "
+            "~/Downloads/sallyport/ and returns {status, contentType, mode, path, size, filename, "
+            "renamedFrom?} without the data: use it for binary data or a file to upload. Without "
+            "it you get {status, contentType, headers, mode, data}, mode 'text' or 'base64'. Over "
+            "~9 MiB fails with fetch_too_large, with saveAs too: use a Range header. "
+            "fetch_timeout: a response that never ends (stream, long-poll)."
         ),
         inputSchema={
             "type": "object",
@@ -1498,115 +1063,83 @@ TOOLS: list[Tool] = [
                 "method": {"type": "string", "default": "GET"},
                 "headers": {"type": "object", "additionalProperties": {"type": "string"}},
                 "body": {"type": "string"},
-                "returnAs": {"type": "string", "enum": ["auto", "text", "base64"]},
-                "saveAs": {
+                "returnAs": {
                     "type": "string",
-                    "description": (
-                        "Filename (single name, no path) under ~/Downloads/sallyport/ to "
-                        "write the body to instead of returning it"
-                    ),
+                    "enum": ["auto", "text", "base64"],
+                    "description": "Default auto (by content type); base64 with saveAs",
                 },
+                "saveAs": {"type": "string", "description": "Single file name, no path"},
                 "tabId": _TAB_ID_SCHEMA,
             },
             "required": ["url"],
             "additionalProperties": False,
         },
+        annotations=_CAN_LOSE_DATA,
     ),
     Tool(
         name="upload",
         description=(
-            "Attach local files to an <input type=file>. selector is a CSS "
-            "selector or a @eN ref from snapshot. paths is a non-empty array "
-            "of ABSOLUTE filesystem paths (no '..' segments) — Chrome reads "
-            "them via the debugger from the user's disk. The page's domain "
-            "must be in the allowlist AND each path must resolve to a "
-            "location under the daemon sandbox (~/Downloads/sallyport by "
-            "default, override via SALLYPORT_DOWNLOAD_DIR — same dir "
-            "save_to_file writes to). Paths outside the sandbox fail with "
-            "unsafe_path; symlink escapes are caught by Path.resolve(). "
-            "Non-file-input targets fail with wrong_element; several paths for an "
-            "input WITHOUT the multiple attribute fail with bad_args rather than "
-            "half-attaching. Returns {ok, count, files, applied, accepted?} where "
-            "`accepted` is what the input actually HOLDS after the attach: "
-            "applied='yes' it took them, 'no' the page rejected or filtered the "
-            "selection (a size/type handler runs on the change event this fires — "
-            "do NOT submit the form, fix the file), 'unclear' the input was "
-            "replaced right after the write so nothing is claimed. "
-            "Typical flow: "
-            "fetch_in_page with saveAs=<filename> → upload from "
-            "~/Downloads/sallyport/ (saveAs keeps the bytes out of your context; "
-            "the older fetch_in_page → save_to_file pair still works)."
+            "Attach local files to an <input type=file>. Every path must be absolute and inside "
+            "~/Downloads/sallyport/ (or SALLYPORT_DOWNLOAD_DIR), else unsafe_path; fetch_in_page "
+            "saveAs writes there. wrong_element: not a file input. Several paths need an input "
+            "with `multiple` (bad_args). Returns {ok, count, files, applied, accepted?}, accepted "
+            "being the names the input now holds. applied: 'yes'; 'no' the page rejected or "
+            "filtered them (size, type): do NOT submit, fix the file; 'unclear' the input was "
+            "replaced, check the page."
         ),
         inputSchema={
             "type": "object",
             "properties": {
-                "selector": {"type": "string"},
+                "selector": _SELECTOR_SCHEMA,
                 "paths": {
                     "type": "array",
                     "items": {"type": "string"},
                     "minItems": 1,
-                    "description": "Absolute paths to local files",
                 },
                 "tabId": _TAB_ID_SCHEMA,
             },
             "required": ["selector", "paths"],
             "additionalProperties": False,
         },
+        annotations=_CAN_LOSE_DATA,
     ),
     Tool(
         name="save_to_file",
         description=(
-            "Save a base64-encoded blob to ~/Downloads/sallyport/<filename>. Runs "
-            "entirely in the daemon (no extension round-trip), sandboxed: filename "
-            "must be a single component with no path separators or leading dot. "
-            "Override the download directory with SALLYPORT_DOWNLOAD_DIR. Returns "
-            "{path, size, filename, renamedFrom?}. An existing file is NEVER "
-            "overwritten: a taken name gets a numbered variant (report.pdf -> "
-            "report-1.pdf) and `filename` is the one actually written, with "
-            "renamedFrom carrying what you asked for — so use `filename` from the "
-            "result, not the string you sent. Use it for a blob you already hold; to download one, "
-            "prefer fetch_in_page with saveAs, which writes it without the bytes "
-            "ever passing through your context."
+            "Save base64 data you already hold as a file in ~/Downloads/sallyport/ (or "
+            "SALLYPORT_DOWNLOAD_DIR). To download something use fetch_in_page with saveAs: "
+            "the bytes then never enter your context. Returns {path, size, filename, "
+            "renamedFrom?}; an existing file is never overwritten, the new one is renamed "
+            "(report-1.pdf), so use the returned filename."
         ),
         inputSchema={
             "type": "object",
             "properties": {
-                "data": {"type": "string", "description": "base64-encoded bytes"},
+                "data": {"type": "string", "description": "base64"},
                 "filename": {
                     "type": "string",
-                    "description": "Single filename component, no slashes or '..'",
+                    "description": "Single name: no slashes, no leading dot",
                 },
             },
             "required": ["data", "filename"],
             "additionalProperties": False,
         },
+        annotations=_ACTS,
     ),
     Tool(
         name="status",
         description=(
-            "Instant daemon/extension health check — answered by the daemon "
-            "itself, no browser round-trip, and it never queues behind a "
-            "running tool call (it takes neither a lane nor a browser slot). "
-            "Returns {connected, mode, version, port, pendingCalls, "
-            "maxConcurrentCalls, uptimeS, lastCalls, lastError, "
-            "lastHandshakeError, lastHandshakeErrorAt}. mode is 'broker' (a shared broker daemon "
-            "serving several sessions — every act/read tool needs an explicit "
-            "tabId you own, and navigate with no tabId opens a new owned tab) or "
-            "'standalone' (the active-tab fallback applies). lastCalls is the "
-            "last few tool OUTCOMES (oldest→newest) as {tool, ok, ms, code?} "
-            "— outcomes only, never the args — and lastError is the most "
-            "recent failure {tool, code, error} or null, so you can attribute "
-            "'it just timed out' to a specific tool/code. lastCalls, lastError "
-            "and pendingCalls are YOUR session's only; maxConcurrentCalls is how "
-            "many calls the browser runs at once across all sessions, which is "
-            "what a `busy` failure means you were queued behind. When connected=false, "
-            "lastHandshakeError says WHY the extension leg last failed to attach "
-            "(wrong secret, clock skew, no hello) — tells 'extension rejected / "
-            "never attached' apart from 'attached but slow'. Use it as "
-            "loop-iteration preflight: if connected=false, skip the browser "
-            "work instead of burning a 60 s timeout."
+            "Check the bridge's health: extension connected or not, mode, last failures. Answers "
+            "at once even while other calls run; if connected=false skip browser work. Returns "
+            "{connected, mode, version, pendingCalls, maxConcurrentCalls, lastCalls, lastError, "
+            "lastHandshakeError, lastHandshakeErrorAt}. mode 'broker': every page call needs a "
+            "tabId you opened; 'standalone': the active tab is the default. lastCalls [{tool, ok, "
+            "ms, code?}] and lastError {tool, code, error} are this session's own. `busy` errors: "
+            "maxConcurrentCalls calls of all sessions were already running. lastHandshakeError: "
+            "why the extension was rejected (wrong secret, clock skew)."
         ),
         inputSchema={"type": "object", "properties": {}, "additionalProperties": False},
+        annotations=_READS,
     ),
 ]
 
@@ -1676,6 +1209,14 @@ def _as_image_content(name: str, data: Any) -> list[TextContent | ImageContent] 
     ]
 
 
+def _new_server() -> Server:
+    """`Server` grew its `instructions` argument after mcp 1.0, the oldest version
+    pyproject allows: there the server just starts without them."""
+    if "instructions" in inspect.signature(Server.__init__).parameters:
+        return Server("sallyport", instructions=INSTRUCTIONS)
+    return Server("sallyport")
+
+
 def build_server(
     bridge: Bridge, client_id: str | None = None, client_label: str | None = None
 ) -> Server:
@@ -1683,7 +1224,7 @@ def build_server(
     identity threaded into every tool call (tab ownership / diagnostics scope)
     and `client_label` is that session's cosmetic name for the audit log; the
     stdio/standalone path leaves both None, unchanged."""
-    server: Server = Server("sallyport")
+    server: Server = _new_server()
 
     @server.list_tools()  # type: ignore[no-untyped-call]
     async def _list_tools() -> list[Tool]:
