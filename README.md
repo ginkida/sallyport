@@ -39,8 +39,8 @@ everything. Sallyport changes the default in five places:
 1. **HMAC-SHA256 on every frame.** A 32-byte random secret lives in
    `~/.config/sallyport/secret` (chmod 600) and is generated on first run. Both
    sides sign every WS frame and verify timestamp drift (≤ 30 s) and nonce
-   freshness (rolling cache of 4096 nonces — replay-protected and persisted
-   across extension service-worker eviction). A
+   freshness (rolling cache of 4096 nonces; the last 10 minutes of them are
+   persisted, so replay protection survives service-worker eviction). A
    cross-language test pin in pytest + vitest guarantees the canonical-JSON
    and MAC bytes stay byte-for-byte compatible.
 2. **Domain allowlist enforced in the extension.** Tools refuse to run on any
@@ -54,7 +54,7 @@ everything. Sallyport changes the default in five places:
    unless `allowPassword=true`. The daemon refuses to bind to anything that
    isn't a loopback address. WS frames over 16 MiB are dropped (1009).
 5. **Operational visibility.** Every tool call (and its outcome — `ok` or
-   `error`) is appended to `chrome.storage.local.sallyport_audit` (last 500
+   `error`) is appended to the audit log in `chrome.storage.local` (last 500
    entries), browsable and JSON-exportable from the popup. One-click **Pause**
    in the popup stops the WS connection and rejects all tool calls.
 
@@ -262,7 +262,7 @@ the full model, including the tab-ownership and MCP-client-auth invariants.
 | Name | Notes |
 |---|---|
 | `list_tabs` | No allowlist check — listing is free. |
-| `navigate` | Checks the *destination* URL against allowlist. `waitFor={selector?,text?,absent?,timeoutMs?}` polls after the load until the page is actually usable (SPAs render long after "loaded"). |
+| `navigate` | Checks the *destination* URL against allowlist. `waitFor={selector?,text?,absent?,quietMs?,timeoutMs?}` waits until the page is actually usable (SPAs render long after "loaded"), and returns as soon as it is, even if images or trackers are still loading (`stillLoading:true`). |
 | `reload` | Hard reload via `bypassCache=true`. Allowlist-gated; refs invalidate. |
 | `history_go` | Back/forward through the tab's session history — return to the previous page without knowing its URL. `direction='back'\|'forward'`, `steps` hops several entries in one jump (intermediate pages never load). The **landing** entry is allowlist-checked *before* anything moves (`Page.getNavigationHistory` → `Page.navigateToHistoryEntry`, no `evaluate`); too far → `no_history` with how far it does reach — neither error names the blocked page's host, to avoid an oracle over non-allowlisted browsing history. On a `timeout`, don't assume it failed: the hop can land before the load watchdog fires, so check with `read_text`/`snapshot` rather than blindly retrying. Conversely, if a `beforeunload` prompt cancels the hop (dismissed by default), that's caught too — `navigation_cancelled` instead of silently reporting success on a page the tab never actually reached (a hop not served from the back/forward cache is a live navigation, so the check tolerates a legitimate mid-hop redirect and reports wherever the tab actually landed, not just the requested entry's URL). Refs invalidate; optional `waitFor`. |
 | `close_tab` | `tabId` required — no implicit fallback (closing the wrong tab loses work). |
@@ -283,7 +283,7 @@ the full model, including the tab-ownership and MCP-client-auth invariants.
 | `screenshot` | PNG/JPEG as a native MCP image block. `maxWidth` downscales so the returned **image** is at most that many pixels wide (it accounts for the display's device pixel ratio and for any `set_viewport` emulation), `region={x,y,width,height}` crops (viewport-relative CSS px). Hidden tabs fail fast with `tab_not_visible`; `bringToFront=true` activates the tab first (steals focus). A capture too big for the wire fails with `screenshot_too_large` rather than dropping the connection — shrink it with `maxWidth`/`region`/`format=jpeg` (or a lower `deviceScaleFactor`). |
 | `set_viewport` | Emulate a device viewport — the way to test responsive/mobile layouts. Per **tab**, not a window resize: it disturbs nothing the human is looking at, and gives you a device pixel ratio and mobile `<meta name=viewport>` handling that no window size can. `preset` (`mobile-small` 375×667, `mobile` 393×852, `mobile-large` 412×915, `tablet` 820×1180, `desktop` 1280×800, `desktop-wide` 1920×1080) or explicit `width`+`height`, with `deviceScaleFactor` (≤ 3), `mobile`, `touch`, `orientation`. The mobile presets also present a mobile Chrome UA + matching UA client hints (`mobileUserAgent=false` opts out), so a UA-sniffing server sends its mobile bundle — set the viewport **before** navigating. `reset=true` restores the real viewport; no arguments at all reads the current one. Reports what the page actually sees, not what you asked for. Refs invalidate (a breakpoint change remounts DOM). Structured CDP only, no `evaluate`. |
 | `print_to_pdf` | Render the page to a PDF in the download sandbox — returns `{path, size, filename}`, so the bytes never enter the model context. Unlike `screenshot` it **needs no visible tab**: a background agent tab prints fine, which makes it the fallback when a capture fails with `tab_not_visible`. `landscape`, `printBackground` (default true), `scale` (0.1–2). `filename` is a single name with no path separators (default `print-<UTC timestamp>.pdf`) written under `~/Downloads/sallyport/` — same sandbox as `save_to_file`. Fails with `pdf_too_large` past the bridge frame cap (~9 MiB). Structured CDP only, no `evaluate`. |
-| `wait_for` | Poll (250 ms) until a selector/`@eN` ref is visible (for CSS: any match — not necessarily the first, which `click`/`fill` act on; with `absent=true`, gone means no match is visible) and/or page text contains a substring; `absent=true` waits until it is GONE. `timeoutMs` ≤ 30 s; timeout returns `{found:false}`, not an error. Replaces blind sleeps. Prefer the embedded `waitFor` on the preceding action when there is one. |
+| `wait_for` | Poll (250 ms) until a selector/`@eN` ref is visible (for CSS: any match — not necessarily the first, which `click`/`fill` act on; with `absent=true`, gone means no match is visible) and/or page text contains a substring (or any one of a list: `matchedText`); `absent=true` waits until it is GONE. `timeoutMs` ≤ 30 s; timeout returns `{found:false}`, not an error; `quietMs` gives up earlier, once the page stops changing (`reason:'quiet'`). Replaces blind sleeps. Prefer the embedded `waitFor` on the preceding action when there is one. |
 | `settle` | Wait for the DOM to stop changing (no child, text or attribute mutations in the top-level document for `stableMs`, default 500 ms) — for "the page just did *something*" moments with no single element to `wait_for`. Catches equal-length edits and changes between polls. Excludes iframe/shadow-root contents, CSS animations and network activity. A navigation mid-wait continues on the new page. Poll (250 ms), ≤ 30 s; a never-settling page returns `{settled:false}`, not an error. |
 | `find` | Semantic element locator — match by `role`/`name`/`nameExact`/`value` over the accessibility tree instead of a CSS selector, ranked exact-match-first (`limit`, ≤ 50). No `evaluate`, no probe. |
 | `reveal` | Scroll a virtualized list/container and re-`snapshot` until an element matching `find`'s predicate appears — for infinite-scroll feeds and lazy-rendered tables. `container` is the element that scrolls; between steps reveal waits for its subtree to go quiet (≈ 0.5–1.5 s), so a clock or ticker elsewhere on the page doesn't slow it, and a step that reaches the end waits on the whole page for the next batch to load. Stops on found/stall/`maxSteps` (≤ 40)/timeout. |
@@ -475,6 +475,9 @@ extensions, run from `extension/`:
 ```sh
 CHROME_BIN='/absolute/path/to/chromium' npm run test:browser
 ```
+
+`npm run bench:browser` (same `CHROME_BIN`) measures per-call latency the same
+way; `-- --quick` is a shorter run, `-- --extension DIR` measures another checkout.
 
 The test creates an isolated temporary profile, loads the extension, and uses
 a localhost fixture to exercise real console/network capture, immediate
