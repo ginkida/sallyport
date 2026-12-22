@@ -1,7 +1,6 @@
-import { attach } from './cdp.js';
 import { BridgeError } from './errors.js';
 import { ensureAllowed } from './gates.js';
-import { minSettleTimeoutMs, parseTimeoutMs, settleFor } from './poll.js';
+import { attachBounded, minSettleTimeoutMs, parseTimeoutMs, settleFor } from './poll.js';
 import { resolveTab } from './tabs.js';
 import { budgetLeft } from './budget.js';
 import type { Tool } from './types.js';
@@ -40,7 +39,7 @@ export const settle: Tool = async (args, ctx) => {
   }
   const tab = await resolveTab(args);
   await ensureAllowed(tab.url);
-  await attach(tab.id!);
+  await attachBounded(tab.id!, ctx?.startedAt);
   // What the CALL has left (budget.ts), not a fresh allowance.
   const effective = Math.min(timeoutMs, budgetLeft(ctx?.startedAt, Date.now()));
   if (effective < need) {
