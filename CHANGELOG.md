@@ -39,7 +39,8 @@ uses [Semantic Versioning](https://semver.org/).
   form" in one call.
 - `waitFor` / `wait_for`: `quietMs` gives up once the page has stopped changing
   (`reason:'quiet'`) instead of sitting out the whole timeout for text that will
-  never come; alone, it waits for the page to go quiet.
+  never come; alone, it waits for the page to go quiet. It watches the DOM, not
+  the network: a slow request with no spinner looks quiet.
 - Tool annotations (`readOnlyHint`, `destructiveHint`), so a client can tell a
   look from an action.
 - The daemon logs one line per call: tool, outcome, duration and session label.

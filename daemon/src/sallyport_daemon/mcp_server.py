@@ -106,7 +106,9 @@ _WAIT_PROPERTIES: dict[str, Any] = {
         "type": "integer",
         "minimum": 250,
         "maximum": 10000,
-        "description": "Give up after this long without DOM changes; alone = wait for quiet",
+        "description": (
+            "Give up after this long without DOM changes (network not seen); alone = wait for quiet"
+        ),
     },
 }
 
@@ -856,7 +858,8 @@ TOOLS: list[Tool] = [
             "be hidden. Transparent or visibility:hidden counts as visible: for a fade wait on a "
             "state class (.modal.show). Returns {found, elapsedMs, reason?, matchedText?}; "
             "found=false is not an error. reason: timeout, or quiet = no DOM change for quietMs, "
-            "so waiting longer will hardly help (never while the tab is loading). "
+            "never while the tab is loading. A request in flight is NOT seen: before repeating an "
+            "action, check its effect or wait with a larger quietMs. "
             "budgetLimited=true: cut short by the call's ~50 s total. Fails with bad_args on "
             "malformed CSS and domain_not_allowed if the page leaves the allowlist meanwhile."
         ),
