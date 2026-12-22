@@ -1,8 +1,9 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createHmac } from 'node:crypto';
 import {
   Signer,
   decodeSecret,
+  REPLAY_PERSIST_MS,
   type ReplayCacheSnapshot,
   type ReplayCacheStore,
 } from '../src/crypto.js';
@@ -275,7 +276,7 @@ describe('Signer.verify replay protection', () => {
 
   it('accepts only one of two concurrent copies of the same frame', async () => {
     // WebCrypto verification yields. Without serialization both calls can
-    // pass the seenSet check before either records the nonce.
+    // pass the replay check before either records the nonce.
     const peer = await makeSigner(SECRET_BYTES);
     const verifier = await makeSigner(SECRET_BYTES);
     const frame = await peer.sign('ping', {});
@@ -342,6 +343,52 @@ describe('Signer persisted nonce-cache lifecycle', () => {
     const restartedWorker = new Signer(store);
     await restartedWorker.setSecret(SECRET_BYTES);
     await expect(restartedWorker.verify(frame)).rejects.toThrow(/replay/);
+  });
+
+  it('persists every nonce whose frame a restarted worker could still accept', async () => {
+    const start = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(start);
+    try {
+      const store = makeReplayStore();
+      const peer = await makeSigner(SECRET_BYTES);
+      const worker = new Signer(store);
+      await worker.setSecret(SECRET_BYTES);
+      // Stamped as far ahead as is allowed: replayable for twice the skew.
+      clock.mockReturnValue(start + MAX_CLOCK_SKEW_S * 1000);
+      const ahead = await peer.sign('ping', {});
+      clock.mockReturnValue(start);
+      await worker.verify(ahead);
+
+      clock.mockReturnValue(start + 2 * MAX_CLOCK_SKEW_S * 1000 - 1000);
+      await worker.verify(await peer.sign('ping', {})); // rewrites the snapshot
+      const restarted = new Signer(store);
+      await restarted.setSecret(SECRET_BYTES);
+      await expect(restarted.verify(ahead)).rejects.toThrow(/replay/);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('drops long-dead nonces from the snapshot but not from the live cache', async () => {
+    const start = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(start);
+    try {
+      const store = makeReplayStore();
+      const peer = await makeSigner(SECRET_BYTES);
+      const worker = new Signer(store);
+      await worker.setSecret(SECRET_BYTES);
+      const old = await peer.sign('ping', {});
+      await worker.verify(old);
+      clock.mockReturnValue(start + REPLAY_PERSIST_MS + 1);
+      const fresh = await peer.sign('ping', {});
+      await worker.verify(fresh);
+      expect(store.snapshot?.nonces).toEqual([fresh.nonce]);
+      // Even a clock stepping back cannot revive it while this worker lives.
+      clock.mockReturnValue(start);
+      await expect(worker.verify(old)).rejects.toThrow(/replay/);
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it('does not restore nonces saved for a different secret', async () => {
