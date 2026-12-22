@@ -167,6 +167,21 @@ const server = createServer((req, res) => {
         // Back/forward-cache restores are told apart from fresh loads.
         'window.__shows = []; addEventListener("pageshow", (e) => __shows.push(e.persisted));</script>',
     );
+  } else if (req.url?.startsWith('/hangingimg')) {
+    setTimeout(() => res.destroy(), 4000);
+  } else if (req.url?.startsWith('/lateapp.js')) {
+    // Slower than the HTML: the button exists well before its handler does.
+    setTimeout(() => {
+      res.writeHead(200, { 'Content-Type': 'text/javascript' });
+      res.end('document.getElementById("go").onclick = () => { out.textContent = "handled"; };');
+    }, 400);
+  } else if (req.url?.startsWith('/early')) {
+    // Usable long before 'complete', which waits for the image.
+    res.writeHead(200, { 'Content-Type': 'text/html' });
+    res.end(
+      '<!doctype html><title>Early</title><script defer src="/lateapp.js"></script>' +
+        '<button id="go">Go early</button><p id="out"></p><img src="/hangingimg">',
+    );
   } else if (req.url?.startsWith('/slow')) {
     // A navigation that stays pending: the old document stays on screen.
     setTimeout(() => {
@@ -587,6 +602,8 @@ try {
       '--disable-sync',
       '--metrics-recording-only',
       '--remote-debugging-port=0',
+      // Without it macOS asks the human for their keychain password on every launch.
+      '--use-mock-keychain',
       `--user-data-dir=${profileDir}`,
       `--disable-extensions-except=${extensionDir}`,
       `--load-extension=${extensionDir}`,
@@ -902,8 +919,16 @@ try {
   assert.equal(q.spaRearmed, true, JSON.stringify(q));
   assert.equal(q.listenersAfterSpa, 2, JSON.stringify(q));
   // A disarmed document restored from the back/forward cache has its guard.
-  assert.equal(q.backShows, '[false,true]', JSON.stringify(q));
-  assert.equal(q.listenersAfterBack, 3, JSON.stringify(q));
+  // Chrome keeps a page there only when it chooses to; a fresh load instead
+  // proves nothing about the restore, so say so rather than fail or pass it.
+  if (q.backShows === '[false]') {
+    process.stdout.write(
+      'SKIPPED: Chrome did not use the back/forward cache; restore not checked\n',
+    );
+  } else {
+    assert.equal(q.backShows, '[false,true]', JSON.stringify(q));
+    assert.equal(q.listenersAfterBack, 3, JSON.stringify(q));
+  }
   assert.equal(q.idlAfterBack, 'function', JSON.stringify(q));
   assert.equal(q.pristineAfterBack, true, JSON.stringify(q));
   // zone.js-style multiplexing: the guard is intact and runs exactly once.
@@ -984,6 +1009,29 @@ try {
     value(await callTool('navigate', { url: fixtureUrl, tabId }));
     // fill by @eN straight after an a11y snapshot: nothing has fetched the DOM
     // document yet, which is the state a ref-based password gate must handle.
+    // A present waitFor ends the load wait early — but not before the page's
+    // deferred script has run, or the click below would do nothing.
+    const early = value(
+      await callTool('navigate', {
+        url: fixtureUrl + '/early',
+        tabId,
+        waitFor: { text: 'Go early' },
+        observe: { snapshot: 'compact' },
+      }),
+    );
+    assert.equal(early.stillLoading, true, JSON.stringify(early));
+    assert.equal(early.wait.found, true, JSON.stringify(early));
+    const goRef = early.observed.elements.find((e) => e.name === 'Go early').ref;
+    const handled = value(
+      await callTool('click', { selector: goRef, tabId, waitFor: { text: ['nope', 'handled'] } }),
+    );
+    assert.equal(handled.wait.matchedText, 'handled', JSON.stringify(handled));
+    const quiet = value(
+      await callTool('wait_for', { text: 'never there', quietMs: 300, timeoutMs: 1000, tabId }),
+    );
+    assert.equal(quiet.found, false, JSON.stringify(quiet));
+    process.stdout.write('PASS: navigate goes on once its condition holds; the page is usable\n');
+    value(await callTool('navigate', { url: fixtureUrl, tabId }));
     const snap = value(await callTool('snapshot', { compact: true, tabId }));
     const nameRef = snap.elements.find((e) => e.role === 'textbox' && /Name/.test(e.name))?.ref;
     assert.ok(nameRef, JSON.stringify(snap.elements));
@@ -1311,7 +1359,9 @@ try {
     for (const e of siteB.elements) assert.ok(Number(e.ref.slice(2)) > maxA, e.ref);
     console.log('PASS: MCP refs from a page that navigated itself cross-site are refused');
     const audit = await popupEval(
-      'chrome.storage.local.get("sallyport_audit").then(value => value.sallyport_audit)',
+      `chrome.storage.local.get(null).then((all) => Object.keys(all)
+        .filter((key) => key.startsWith('sallyport_audit_') && all[key])
+        .map((key) => all[key].entry))`,
     );
     assert.ok(audit.some((row) => row.tool === 'click' && row.ok));
     assert.ok(!JSON.stringify(audit).includes('do-not-record'));

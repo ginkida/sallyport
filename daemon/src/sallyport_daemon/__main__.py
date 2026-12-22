@@ -22,6 +22,7 @@ import ipaddress
 import json
 import logging
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -187,6 +188,37 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     return p.parse_args(argv)
 
 
+# INFO loggers of our dependencies that say nothing `sallyport.*` does not: the
+# MCP SDK's "Processing request of type CallToolRequest" (no tool, no duration —
+# `sallyport.calls` has both) and websockets' "connection open" beside our own
+# "client attached". Together they were most of a long-lived broker's log.
+_CHATTY_LOGGERS = ("mcp.server.lowlevel.server", "websockets.server")
+
+_REJECTED_REQUEST = "Failed to validate request: "
+
+
+class _RejectedRequestFilter(logging.Filter):
+    """Cut the MCP SDK's rejected-request warning down to one line.
+
+    A client newer than the SDK opens every session by probing a method it does
+    not know (`server/discover`), gets the JSON-RPC error it is prepared for and
+    falls back to `initialize`. The SDK logs that as a pydantic report with one
+    entry per request type it DOES know: ~90 lines per session start. The first
+    line and the method are all there is to learn from it."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        message = record.getMessage()
+        if message.startswith(_REJECTED_REQUEST) and "\n" in message:
+            method = re.search(r"\.method\n.*?input_value='([^'\n]{1,80})'", message)
+            record.msg = (
+                f"{_REJECTED_REQUEST}method {method[1]!r} is not supported"
+                if method
+                else message.split("\n", 1)[0]
+            )
+            record.args = None
+        return True
+
+
 def setup_logging(verbose: bool) -> None:
     # All logs to stderr — stdout is the MCP wire.
     logging.basicConfig(
@@ -194,6 +226,12 @@ def setup_logging(verbose: bool) -> None:
         level=logging.DEBUG if verbose else logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
+    if verbose:
+        return
+    for name in _CHATTY_LOGGERS:
+        logging.getLogger(name).setLevel(logging.WARNING)
+    for handler in logging.getLogger().handlers:
+        handler.addFilter(_RejectedRequestFilter())
 
 
 def refuse_non_loopback(host: str) -> None:

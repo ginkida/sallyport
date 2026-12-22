@@ -420,6 +420,107 @@ describe('appendAudit — truncates entries before storage', () => {
   });
 });
 
+describe('audit log storage layout', () => {
+  const HEAD = 'sallyport_audit';
+  type Area = {
+    get(keys: string | string[]): Promise<Record<string, unknown>>;
+    set(items: Record<string, unknown>): Promise<void>;
+  };
+  const local = () => chrome.storage.local as unknown as Area;
+
+  it('an append reads the head and writes one row, however full the log is', async () => {
+    for (let i = 0; i < AUDIT_LIMIT + 3; i++) await appendAudit(mkEntry(i));
+    const area = local();
+    const { get, set } = area;
+    const reads: unknown[] = [];
+    const writes: string[][] = [];
+    area.get = (keys) => {
+      reads.push(keys);
+      return get(keys);
+    };
+    area.set = (items) => {
+      writes.push(Object.keys(items));
+      return set(items);
+    };
+    await appendAudit(mkEntry(AUDIT_LIMIT + 3));
+    expect(reads).toEqual([HEAD]);
+    // Row and head in ONE set(): a worker that dies leaves both or neither.
+    expect(writes).toEqual([[`${HEAD}_3`, HEAD]]);
+  });
+
+  it('keeps and converts a log an earlier version stored as one array', async () => {
+    const { store } = installChromeMock();
+    const old = Array.from({ length: AUDIT_LIMIT }, (_v, i) => mkEntry(i));
+    store.set(HEAD, old);
+    // The popup may read it before any call has converted it.
+    expect(await getAudit()).toEqual(old);
+    await appendAudit(mkEntry(AUDIT_LIMIT));
+    expect(Array.isArray(store.get(HEAD))).toBe(false);
+    expect((await getAudit()).map((e) => e.ts)).toEqual(
+      Array.from({ length: AUDIT_LIMIT }, (_v, i) => i + 1),
+    );
+  });
+
+  it('a conversion that cannot be written leaves the old log for the next call', async () => {
+    const { store } = installChromeMock();
+    store.set(HEAD, [mkEntry(1), mkEntry(2)]);
+    const area = local();
+    const { set } = area;
+    area.set = async () => {
+      throw new Error('quota exceeded');
+    };
+    await expect(appendAudit(mkEntry(3))).rejects.toThrow('quota');
+    area.set = set;
+    expect((await getAudit()).map((e) => e.ts)).toEqual([1, 2]);
+    await appendAudit(mkEntry(4));
+    expect((await getAudit()).map((e) => e.ts)).toEqual([1, 2, 4]);
+  });
+
+  it('stays cleared when an OLDER build cleared it: rows without a head are not a log', async () => {
+    const { store } = installChromeMock();
+    await appendAudit(mkEntry(1));
+    await appendAudit(mkEntry(2));
+    store.delete(HEAD); // all that 0.27.0's clearAudit removes
+    expect(await getAudit()).toEqual([]);
+    await appendAudit(mkEntry(3));
+    expect((await getAudit()).map((e) => e.ts)).toEqual([mkEntry(3).ts]);
+  });
+
+  it('folds in rows an older build wrote as an array after a downgrade', async () => {
+    const { store } = installChromeMock();
+    await appendAudit(mkEntry(1));
+    await appendAudit(mkEntry(2));
+    store.set(HEAD, [mkEntry(3)]); // the older build saw no array and began one
+    await appendAudit(mkEntry(4));
+    expect((await getAudit()).map((e) => e.ts)).toEqual([1, 2, 3, 4]);
+  });
+
+  it('a clear between two appends empties a wrapped log for good', async () => {
+    const { store } = installChromeMock();
+    for (let i = 0; i < AUDIT_LIMIT + 7; i++) await appendAudit(mkEntry(i));
+    await clearAudit();
+    expect([...store.keys()].filter((k) => k.startsWith(HEAD))).toEqual([]);
+    await appendAudit(mkEntry(1000));
+    await appendAudit(mkEntry(1001));
+    expect((await getAudit()).map((e) => e.ts)).toEqual([1000, 1001]);
+  });
+
+  it('a clear landing inside an append keeps only that row, and later ones follow it', async () => {
+    for (let i = 0; i < AUDIT_LIMIT + 7; i++) await appendAudit(mkEntry(i));
+    const area = local();
+    const { get } = area;
+    area.get = async (keys) => {
+      const out = await get(keys);
+      area.get = get;
+      await clearAudit();
+      return out;
+    };
+    await appendAudit(mkEntry(1000));
+    await appendAudit(mkEntry(1001));
+    expect((await getAudit()).map((e) => e.ts)).toEqual([1000, 1001]);
+  });
+});
+
 describe('appendAudit under concurrent tool calls', () => {
   it('keeps every entry when appends overlap', async () => {
     // appendAudit is a read-modify-write across two awaited storage

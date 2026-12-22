@@ -61,7 +61,7 @@ the "Tools" table for per-tool notes. Quick reference:
 
 | Concern | Mechanism | Where |
 |---|---|---|
-| Daemon ↔ extension authenticity | HMAC-SHA256, ts±30 s, 4096-nonce cache | `daemon/.../protocol.py`, `extension/src/crypto.ts` |
+| Daemon ↔ extension authenticity | HMAC-SHA256, ts±30 s, 4096-nonce cache (the extension persists the last 10 minutes of it for a restarted worker) | `daemon/.../protocol.py`, `extension/src/crypto.ts` |
 | Network exposure | Loopback-only bind (`refuse_non_loopback`) | `daemon/.../__main__.py` |
 | Domain scope | Allowlist enforced before every DOM tool | `extension/src/allowlist.ts`, `extension/src/tools/gates.ts` |
 | Arbitrary JS | Per-domain `allowEvaluate` opt-in; fixed-literal probes (`fetch_in_page` body, `snapshot`'s DOM-fallback walker, `mouse_click`'s aiming probes — coordinates travel as structured `callFunctionOn` arguments, not interpolation; `set_viewport`'s viewport read-back; `screenshot`'s one-word `window.devicePixelRatio` read, used only to RAISE a browser-owned size bound, never to lower it; the one argument-less function an agent's own tab runs before it navigates, which stops its `beforeunload` handlers from cancelling the leave) interpolate no agent input and need only the allowlist | `extension/src/tools/gates.ts:ensureEvaluateAllowed`; `fetch.ts`, `domtree.ts`, `aim.ts`, `viewport.ts`, `screenshot.ts`, `quiet-leave.ts`. `print_to_pdf` runs NO page JS at all — structured CDP only |
@@ -163,6 +163,16 @@ within the allowlist. The extension layer (epoch confirm, owner-scoped
 process itself is compromised, all partitions fall at once.
 
 ## Known limitations
+
+### The persisted replay cache covers 10 minutes
+
+The extension's worker is restarted at will, so its nonce cache is also kept in
+`chrome.storage.session`: the nonces that arrived in the last 10 minutes. A
+frame is refused on its timestamp alone 60 s after it arrived, at the latest, so
+anything older is dead anyway. The exception takes three things at once: the
+worker restarts, the system clock is set back by more than about 9 minutes, and
+someone replays a frame captured on loopback from before that. While the worker
+lives, the in-memory cache (4096, any age) refuses it regardless.
 
 ### Audit log persistence depends on `chrome.storage.local` quota
 

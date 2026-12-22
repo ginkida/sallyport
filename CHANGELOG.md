@@ -6,6 +6,50 @@ uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.28.0] — 2026-12-22
+
+### Changed
+
+- **`navigate` and `reload` no longer wait for the whole page.** With a
+  `waitFor` that names something to appear, they go on as soon as the NEW
+  document shows it, instead of first waiting for every image, tracker and font.
+  The result then says `stillLoading:true`. The old page is never mistaken for
+  the new one (the document's identity is checked, not just its address), a page
+  off the allowlist is not read, and the page's deferred scripts have run, so
+  its buttons work. On a page with one hanging image: 3.1 s → under 0.1 s.
+- **Every call is cheaper once the extension has been in use for a while.** The
+  audit log was one array, read and rewritten whole on every call; each row now
+  has its own storage key (still the last 500; an existing log is converted by
+  the first call). The replay cache was rewritten whole on every frame; the copy
+  kept for a restarted worker now holds the last 10 minutes of nonces, ten times
+  longer than a captured frame stays valid. The in-memory cache still holds
+  4096. In a real Chromium with both full, a simple call went from 40–70 ms to
+  8–17 ms.
+- **The tool catalogue is half its size** (about 105,000 → 55,000 characters),
+  and that is context every session pays for. Rules that span tools moved to the
+  server's `instructions`. Several descriptions that were wrong or missing were
+  corrected on the way (what `close_tab` and session end do to your tabs, what
+  kills an `@eN`, where a field's value can be read).
+- A page that has stopped answering (an open `alert()`, a busy loop) now costs a
+  wait or a navigation its own time limit instead of hanging the call.
+- A present-condition wait looks once more in its first quarter of a second.
+
+### Added
+
+- `waitFor` / `wait_for`: `text` may be a list of up to 10 strings, any of which
+  ends the wait (`matchedText` says which): "either the dashboard or the login
+  form" in one call.
+- `waitFor` / `wait_for`: `quietMs` gives up once the page has stopped changing
+  (`reason:'quiet'`) instead of sitting out the whole timeout for text that will
+  never come; alone, it waits for the page to go quiet. It watches the DOM, not
+  the network: a slow request with no spinner looks quiet.
+- Tool annotations (`readOnlyHint`, `destructiveHint`), so a client can tell a
+  look from an action.
+- The daemon logs one line per call: tool, outcome, duration and session label.
+  Never arguments or error text. The MCP SDK's own per-request chatter is
+  quieter.
+- `npm run bench:browser`: repeatable per-call latency in a real Chromium.
+
 ## [0.27.0] — 2026-11-10
 
 ### Changed
@@ -3281,7 +3325,8 @@ client) and Chrome, end-to-end tested on a real page.
   state wasn't exactly `connected`; now visible in any "paired & not paused"
   state, with dynamic helper text.
 
-[Unreleased]: https://github.com/ginkida/sallyport/compare/v0.27.0...HEAD
+[Unreleased]: https://github.com/ginkida/sallyport/compare/v0.28.0...HEAD
+[0.28.0]: https://github.com/ginkida/sallyport/compare/v0.27.0...v0.28.0
 [0.27.0]: https://github.com/ginkida/sallyport/compare/v0.26.1...v0.27.0
 [0.26.1]: https://github.com/ginkida/sallyport/compare/v0.26.0...v0.26.1
 [0.26.0]: https://github.com/ginkida/sallyport/compare/v0.25.1...v0.26.0

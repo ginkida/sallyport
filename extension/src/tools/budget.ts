@@ -44,6 +44,23 @@ export function stepDeadlineMs(startedAt: number | undefined, now: number): numb
   return Math.max(0, Math.min(CALL_BUDGET_MS, budgetLeft(startedAt, now)));
 }
 
+/** How long a call waits for `attach()` (cdp.ts) to finish configuring a tab
+ * whose page may not be answering. */
+export const ATTACH_DEADLINE_MS = 3_000;
+
+/** ATTACH_DEADLINE_MS, or what the call has left if less — but never so little
+ * that a healthy page is cut off. Pure. */
+export function attachDeadlineMs(startedAt: number | undefined, now: number): number {
+  return Math.max(MIN_STEP_MS, Math.min(ATTACH_DEADLINE_MS, budgetLeft(startedAt, now)));
+}
+
+/** How long past its own timeout a wait (`wait_for`, `waitFor`, `settle`) lets
+ * the page finish answering the probe already sent. A probe is answered by the
+ * RENDERER, and one that never answers must not hold the tab's call queue; the
+ * grace is what lets a wait with little or no time left still take its one
+ * reading. */
+export const PROBE_GRACE_MS = 1_000;
+
 /** Settle `p`, or reject with `onTimeout()` after `ms`. The losing promise is
  * NOT cancelled — this is what frees the tab's call queue (tools.ts onTab) from
  * a page promise that never settles, not a way to stop the page. */

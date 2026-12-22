@@ -288,13 +288,37 @@ export function truncateAuditValue(v: unknown): unknown {
   return truncateAuditValueBudgeted(v, { left: MAX_AUDIT_ITEMS });
 }
 
-/** Serialises audit appends. `appendAuditOnce` is a read-modify-write across
- * two awaited storage round-trips, so two calls finishing near-simultaneously
- * both read the same snapshot and the second `set` silently drops the first's
- * entry. That was unreachable while the connection ran tools one at a time;
- * with concurrent calls it is the steady state. Same shape as the Signer's own
- * FIFO in crypto.ts. The `.catch` keeps one failed write from breaking the
- * chain for every later entry. */
+// The audit log is a RING OF ROWS, one storage key each, not one array. As an
+// array every tool call read and rewrote all AUDIT_LIMIT rows (and Chrome then
+// handed the old AND the new array to every `storage.onChanged` listener)
+// before its result could leave. `K.audit` holds the head, `{ next }`: the
+// sequence number the next row gets; row `seq` lives in slot
+// `seq % AUDIT_LIMIT`, so writing it is also what evicts the row that is
+// AUDIT_LIMIT older. Row and head go in ONE `set()`, which Chrome applies
+// atomically: a worker that dies leaves both or neither. The head keeping the
+// old key is also what the popup's onChanged listener refreshes on.
+type AuditHead = { next: number };
+type AuditSlot = { seq: number; entry: AuditEntry };
+
+const auditSlotKey = (slot: number): string => `${K.audit}_${slot}`;
+/** The head and every slot — the whole log, whichever layout it is in. */
+const auditKeys = (): string[] => [
+  K.audit,
+  ...Array.from({ length: AUDIT_LIMIT }, (_v, i) => auditSlotKey(i)),
+];
+
+function readAuditHead(v: unknown): AuditHead | null {
+  const next = (v as Partial<AuditHead> | null | undefined)?.next;
+  return Number.isSafeInteger(next) && (next as number) >= 0 ? { next: next as number } : null;
+}
+
+/** Serialises audit appends. `appendAuditOnce` is a read-modify-write of the
+ * head across two awaited storage round-trips, so two calls finishing
+ * near-simultaneously would both read the same `next` and the second `set`
+ * would silently overwrite the first's row. That was unreachable while the
+ * connection ran tools one at a time; with concurrent calls it is the steady
+ * state. Same shape as the Signer's own FIFO in crypto.ts. The `.catch` keeps
+ * one failed write from breaking the chain for every later entry. */
 let auditTail: Promise<void> = Promise.resolve();
 
 export function appendAudit(entry: AuditEntry): Promise<void> {
@@ -315,18 +339,51 @@ async function appendAuditOnce(entry: AuditEntry): Promise<void> {
   };
   if (entry.error !== undefined) safe.error = truncateAuditString(entry.error);
 
-  const out = await chrome.storage.local.get(K.audit);
-  const log = (Array.isArray(out[K.audit]) ? out[K.audit] : []) as AuditEntry[];
-  log.push(safe);
-  while (log.length > AUDIT_LIMIT) log.shift();
-  await chrome.storage.local.set({ [K.audit]: log });
+  // Read every time, never cached: the popup clears the log from its own
+  // process, and the head is one small value.
+  const head = readAuditHead((await chrome.storage.local.get(K.audit))[K.audit]);
+  if (head) {
+    const slot: AuditSlot = { seq: head.next, entry: safe };
+    await chrome.storage.local.set({
+      [auditSlotKey(head.next % AUDIT_LIMIT)]: slot,
+      [K.audit]: { next: head.next + 1 },
+    });
+    return;
+  }
+  // No usable head: a first run, a cleared log, or a log an earlier version
+  // stored as one array (which this converts). Renumber whatever is there from
+  // 0 and append, again in one atomic write, so an interrupted upgrade leaves
+  // the old array intact for the next call to convert. Unused slots are blanked
+  // so a leftover row cannot reappear among the renumbered ones.
+  const log = [...(await getAudit()), safe].slice(-AUDIT_LIMIT);
+  const items: Record<string, unknown> = { [K.audit]: { next: log.length } };
+  for (let seq = 0; seq < AUDIT_LIMIT; seq++) {
+    items[auditSlotKey(seq)] =
+      seq < log.length ? ({ seq, entry: log[seq] } satisfies AuditSlot) : null;
+  }
+  await chrome.storage.local.set(items);
 }
 
+/** The log, oldest first. */
 export async function getAudit(): Promise<AuditEntry[]> {
-  const out = await chrome.storage.local.get(K.audit);
-  return Array.isArray(out[K.audit]) ? (out[K.audit] as AuditEntry[]) : [];
+  const out = await chrome.storage.local.get(auditKeys());
+  // No head at all is a CLEARED log. Rows without one are what an older build's
+  // clear leaves behind (it knows only the head's key), and must stay cleared.
+  if (out[K.audit] === undefined) return [];
+  const slots: AuditSlot[] = [];
+  for (let i = 0; i < AUDIT_LIMIT; i++) {
+    const slot = out[auditSlotKey(i)] as AuditSlot | null | undefined;
+    if (slot && typeof slot.seq === 'number' && slot.entry) slots.push(slot);
+  }
+  slots.sort((a, b) => a.seq - b.seq);
+  const log = slots.map((slot) => slot.entry);
+  // Not converted yet (no call since the upgrade). Slots beside an array mean
+  // an older build ran in between, so the array holds the newer rows.
+  const legacy = out[K.audit];
+  if (Array.isArray(legacy)) log.push(...(legacy as AuditEntry[]));
+  return log.slice(-AUDIT_LIMIT);
 }
 
 export async function clearAudit(): Promise<void> {
-  await chrome.storage.local.remove(K.audit);
+  await chrome.storage.local.remove(auditKeys());
 }

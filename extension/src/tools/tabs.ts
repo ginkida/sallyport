@@ -5,12 +5,21 @@ import { getTabOrGone, resolveTab } from './tab-resolve.js';
 export { getTabOrGone, resolveTab } from './tab-resolve.js';
 import { matchAllowlist } from '../allowlist.js';
 import { getAllowlist } from '../storage.js';
-import { attach } from './cdp.js';
 import { clearArmedDialog } from './dialog-capture.js';
 import { ensureAllowed, hostnameOf } from './gates.js';
 import { parseObserve, runObserve } from './observe.js';
-import { loadTimeoutMs } from './budget.js';
-import { parseWaitFor, runEmbeddedWait } from './poll.js';
+import { loadTimeoutMs, raceDeadline } from './budget.js';
+import {
+  attachBounded,
+  canMatchWhileLoading,
+  parseWaitFor,
+  runEmbeddedWait,
+  watchNewDocument,
+  type LoadMatch,
+  type WaitOutcome,
+  type WaitSpec,
+} from './poll.js';
+import { mintLoaderId } from './resolve.js';
 import { resetRefsForTab } from './refs.js';
 import {
   agentTabIds,
@@ -55,9 +64,9 @@ async function openTab(url: string, session?: string): Promise<chrome.tabs.Tab> 
  * situation given this project's own usage model: an agent driving the
  * user's own live Chrome profile, where the user may have DevTools open on
  * the very tab being automated). */
-async function bestEffortAttach(tabId: number): Promise<void> {
+async function bestEffortAttach(tabId: number, startedAt?: number): Promise<void> {
   try {
-    await attach(tabId);
+    await attachBounded(tabId, startedAt);
   } catch {
     // best-effort — see doc comment. A tool that genuinely NEEDS CDP (e.g.
     // an embedded waitFor's polling) will surface its own error from the
@@ -102,7 +111,19 @@ export function landedElsewhere(requested: string, landed: string | undefined): 
  * one the agent actually called so a loop keying on the message (not just the
  * `timeout` code) retries the right tool. */
 export function waitForLoad(tabId: number, toolName: string, timeoutMs = 30000): Promise<void> {
-  return new Promise((resolve, reject) => {
+  return startLoadWait(tabId, toolName, timeoutMs).done;
+}
+
+/** `waitForLoad` that can be called off: `cancel` drops the listeners and the
+ * watchdog at once (and resolves `done`), for a caller that no longer needs the
+ * page to finish. */
+function startLoadWait(
+  tabId: number,
+  toolName: string,
+  timeoutMs: number,
+): { done: Promise<void>; cancel: () => void } {
+  let cancel = (): void => {};
+  const done = new Promise<void>((resolve, reject) => {
     let settled = false;
     const finish = (err?: BridgeError) => {
       if (settled) return;
@@ -113,6 +134,7 @@ export function waitForLoad(tabId: number, toolName: string, timeoutMs = 30000):
       if (err) reject(err);
       else resolve();
     };
+    cancel = () => finish();
     const t = setTimeout(
       () => finish(new BridgeError('timeout', `${toolName}: page load timeout`)),
       timeoutMs,
@@ -156,6 +178,46 @@ export function waitForLoad(tabId: number, toolName: string, timeoutMs = 30000):
       if (ready(tab)) finish();
     });
   });
+  return { done, cancel };
+}
+
+/** How long a navigate/reload may be held up asking which document it is about
+ * to leave. Renderer-answered, so a page frozen on an alert() never says. */
+const LEAVING_LOADER_PEEK_MS = 1_000;
+
+/** The loader id of the document about to be replaced, or null when the browser
+ * will not say in time (no debugger, a frozen page) — the navigation then waits
+ * for 'complete' as it always did. Never throws. */
+async function leavingLoaderId(tabId: number, startedAt?: number): Promise<string | null> {
+  return raceDeadline(
+    mintLoaderId(tabId, startedAt),
+    LEAVING_LOADER_PEEK_MS,
+    () => new Error('loader id read timed out'),
+  ).catch(() => null);
+}
+
+/** Wait for the page to load — or, given `early`, only until its new document
+ * already satisfies that condition, whichever is first. A page is usable long
+ * before 'complete', which also waits for every tracker, pixel and font.
+ *
+ * Returns the match when the condition won, null when the load did; rejects
+ * exactly as `waitForLoad` does. Neither side outlives the other. */
+async function waitForLoadOrMatch(
+  tabId: number,
+  toolName: string,
+  startedAt: number | undefined,
+  early: { spec: WaitSpec; leaving: string | null } | null,
+): Promise<LoadMatch | null> {
+  const load = startLoadWait(tabId, toolName, loadTimeoutMs(startedAt, Date.now()));
+  const loaded = load.done.then(() => null);
+  if (!early) return loaded;
+  const watch = watchNewDocument(tabId, early.spec, early.leaving, startedAt);
+  try {
+    return await Promise.race([loaded, watch.matched.then((m) => m ?? loaded)]);
+  } finally {
+    watch.stop();
+    load.cancel();
+  }
 }
 
 export const listTabs: Tool = async () => {
@@ -207,6 +269,10 @@ export const navigate: Tool = async (args, ctx) => {
   let tab: chrome.tabs.Tab;
   let created = false;
   let disarmed: Disarmed | null = null;
+  // A present condition can end the load wait early (waitForLoadOrMatch), but
+  // only if the new document can be told from the one being left.
+  const earlySpec = canMatchWhileLoading(waitSpec) ? waitSpec : null;
+  let leaving: string | null = null;
   if (createOwn) {
     tab = await openTab(url, ctx?.client);
     created = true;
@@ -219,7 +285,7 @@ export const navigate: Tool = async (args, ctx) => {
     // whatever tool call happens to come next. Best-effort so an attach
     // failure can't abort the call before the epoch mint below runs (which
     // would otherwise orphan the just-created tab: created but unowned).
-    await bestEffortAttach(tab.id!);
+    await bestEffortAttach(tab.id!, ctx?.startedAt);
   } else {
     tab = await resolveTab(args);
     const current = tab.url ?? '';
@@ -228,7 +294,7 @@ export const navigate: Tool = async (args, ctx) => {
       // user content to lose — open the target in a fresh tab instead.
       tab = await openTab(url, ctx?.client);
       created = true;
-      await bestEffortAttach(tab.id!);
+      await bestEffortAttach(tab.id!, ctx?.startedAt);
     } else {
       // Reusing an existing tab DESTROYS whatever it currently holds. If that
       // page is real content that isn't itself allowlisted, refuse — otherwise
@@ -248,7 +314,7 @@ export const navigate: Tool = async (args, ctx) => {
       // document can start executing scripts, so a dialog on load is never
       // missed. Best-effort: a failed attach (e.g. DevTools already open on
       // this tab) must not block the navigate the agent actually asked for.
-      await bestEffortAttach(tab.id!);
+      await bestEffortAttach(tab.id!, ctx?.startedAt);
       // The agent's own tab: leave without Chrome's "Leave site?" prompt, which
       // would raise the agent window over whatever the human is doing and hold
       // the navigation until they answer it (quiet-leave.ts). A human tab
@@ -256,6 +322,9 @@ export const navigate: Tool = async (args, ctx) => {
       if (!isFragmentNavigation(current, url) && (await quietLeaveApproved(tab.id!))) {
         disarmed = await disarmBeforeUnload(tab.id!, ctx?.startedAt);
       }
+      // Last thing before the navigation is issued (and after the disarm, which
+      // cancels one still pending from an earlier call).
+      if (earlySpec) leaving = await leavingLoaderId(tab.id!, ctx?.startedAt);
       try {
         await chrome.tabs.update(tab.id!, { url });
       } catch (e) {
@@ -277,8 +346,14 @@ export const navigate: Tool = async (args, ctx) => {
     if (created) await persistEpochs();
   }
   let loaded = true;
+  let match: LoadMatch | null = null;
   try {
-    await waitForLoad(tab.id!, 'navigate', loadTimeoutMs(ctx?.startedAt, Date.now()));
+    match = await waitForLoadOrMatch(
+      tab.id!,
+      'navigate',
+      ctx?.startedAt,
+      earlySpec && (created || leaving !== null) ? { spec: earlySpec, leaving } : null,
+    );
   } catch (e) {
     // A tab this call CREATED is the agent's to keep using: hand it back with
     // its id (and epoch) marked unloaded rather than fail the call and lose
@@ -322,8 +397,13 @@ export const navigate: Tool = async (args, ctx) => {
   // the moment the new document commits; this is belt-and-suspenders.)
   resetRefsForTab(tab.id!);
   clearArmedDialog(tab.id!);
-  let wait = null;
-  if (waitSpec && !committed) {
+  // (After an early match the document goes on loading, but it stays the same
+  // document: refs minted from here on keep resolving, and nothing below
+  // resets them again.)
+  let wait: WaitOutcome | null = null;
+  if (match) {
+    wait = match.wait;
+  } else if (waitSpec && !committed) {
     // Nothing has committed yet (the usual reason a created tab outlives the
     // watchdog: the server never answered), so there is no page to wait on —
     // every probe would refuse with no_url and read as a generic `error`.
@@ -360,6 +440,7 @@ export const navigate: Tool = async (args, ctx) => {
       ...(landedElsewhere(url, landed) ? { redirectedFrom: url } : {}),
       ...(epoch ? { epoch } : {}),
       ...(loaded ? {} : { loaded: false }),
+      ...(match?.stillLoading ? { stillLoading: true } : {}),
       ...(wait ? { wait } : {}),
       ...(observed ? { observed } : {}),
     },
@@ -410,14 +491,23 @@ export const reload: Tool = async (args, ctx) => {
   // the reloaded page — is live before the reloaded page's scripts run.
   // Best-effort: a failed attach (e.g. DevTools already open on this tab)
   // must not block the reload the agent actually asked for.
-  await bestEffortAttach(tab.id!);
+  await bestEffortAttach(tab.id!, ctx?.startedAt);
   // Same as navigate: an agent's own tab reloads without a "Leave site?" prompt.
   const disarmed = (await quietLeaveApproved(tab.id!))
     ? await disarmBeforeUnload(tab.id!, ctx?.startedAt)
     : null;
+  // Same early exit as navigate: a reload is a new document with a new loader id.
+  const earlySpec = canMatchWhileLoading(waitSpec) ? waitSpec : null;
+  const leaving = earlySpec ? await leavingLoaderId(tab.id!, ctx?.startedAt) : null;
+  let match: LoadMatch | null = null;
   try {
     await chrome.tabs.reload(tab.id!, { bypassCache });
-    await waitForLoad(tab.id!, 'reload', loadTimeoutMs(ctx?.startedAt, Date.now()));
+    match = await waitForLoadOrMatch(
+      tab.id!,
+      'reload',
+      ctx?.startedAt,
+      earlySpec && leaving !== null ? { spec: earlySpec, leaving } : null,
+    );
   } finally {
     // A reload that did not happen — cancelled by a child frame's prompt, a
     // dismissed "Confirm Form Resubmission", a load that never came — leaves
@@ -433,9 +523,9 @@ export const reload: Tool = async (args, ctx) => {
   // so a reload was ALWAYS followed by a wait and/or a re-snapshot. Folding the
   // wait in removes that second call. Errors inside it stay non-fatal
   // (runEmbeddedWait), so a bad selector can't retroactively fail the reload.
-  const wait = waitSpec
-    ? await runEmbeddedWait(tab.id!, waitSpec, ctx?.startedAt, !!observeSpec)
-    : null;
+  const wait =
+    match?.wait ??
+    (waitSpec ? await runEmbeddedWait(tab.id!, waitSpec, ctx?.startedAt, !!observeSpec) : null);
   const observed = observeSpec ? await runObserve(tab.id!, observeSpec, ctx?.startedAt) : null;
   const landed = await currentUrl(tab.id!);
   const finalUrl = landed ?? before;
@@ -450,6 +540,7 @@ export const reload: Tool = async (args, ctx) => {
       // bounces to /login). Previously invisible: the pre-reload URL was
       // reported back as though nothing had moved.
       ...(landedElsewhere(before, landed) ? { redirectedFrom: before } : {}),
+      ...(match?.stillLoading ? { stillLoading: true } : {}),
       ...(wait ? { wait } : {}),
       ...(observed ? { observed } : {}),
     },

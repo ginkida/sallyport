@@ -9,6 +9,7 @@
  */
 
 import {
+  attach,
   cdp,
   looksLikeLostContextError,
   looksLikeMissingNodeError,
@@ -21,10 +22,17 @@ import {
   staleRefError,
   unverifiedRefError,
 } from './errors.js';
-import { ensureStillAllowed } from './gates.js';
+import { ensureAllowed, ensureStillAllowed } from './gates.js';
 import { getRef, isRef } from './refs.js';
-import { refDocumentState } from './resolve.js';
-import { budgetLeft, OBSERVE_RESERVE_MS } from './budget.js';
+import { mainFrameLoaderId, refDocumentState } from './resolve.js';
+import { getTabOrGone } from './tab-resolve.js';
+import {
+  attachDeadlineMs,
+  budgetLeft,
+  OBSERVE_RESERVE_MS,
+  PROBE_GRACE_MS,
+  raceDeadline,
+} from './budget.js';
 import { CREATE_QUIESCENCE_PROBE, OBSERVE_ELEMENT_FN } from './quiescence.js';
 
 const POLL_MS = 250;
@@ -34,11 +42,35 @@ const DEFAULT_TIMEOUT_MS = 10_000;
 // clamped further, to what the call has left (budget.ts, budgetWaitSpec).
 const MAX_TIMEOUT_MS = 30_000;
 
+// A present condition usually comes true right after the action it follows, so
+// its wait takes ONE extra tick inside the first POLL_MS (0, 100, 250, 500, …)
+// and is back on the ordinary grid from there. An absent-wait stays on the grid
+// throughout: right after a click the spinner may not be up yet, and looking
+// harder in that instant only makes a premature "gone" likelier.
+const DENSE_STEPS_MS = [100, POLL_MS - 100];
+
+/** The pause before the next tick. `probeMs` is what the last whole-page read
+ * took: a page slow to answer is not asked again sooner than that, so the extra
+ * ticks cannot pile onto a page that is busy rendering. Pure. */
+export function nextPollDelay(tick: number, absent: boolean, probeMs: number): number {
+  const step = absent ? POLL_MS : (DENSE_STEPS_MS[tick] ?? POLL_MS);
+  return Math.max(step, Math.min(POLL_MS, probeMs));
+}
+
+export const MAX_WAIT_TEXTS = 10;
+export const MIN_QUIET_MS = 250;
+export const MAX_QUIET_MS = 10_000;
+
 export type WaitSpec = {
   selector: string | null;
-  text: string | null;
+  /** An array is ANY-OF: present when at least one is on the page, and (under
+   * `absent`) gone only when none is. */
+  text: string | string[] | null;
   timeoutMs: number;
   absent: boolean;
+  /** Give up once the DOM has been still this long with the condition false;
+   * with no selector/text, stillness IS the condition. */
+  quietMs?: number;
 };
 
 // Why a wait ended unsatisfied — present only on the not-found path, so the
@@ -49,9 +81,17 @@ export type WaitSpec = {
 // typed — a PERMANENT error, retrying never helps), 'domain_not_allowed' (the
 // page navigated off the allowlist WHILE waiting — the wait stopped rather than
 // keep reading it, and the answer is about where the tab went, not about the
-// condition), 'error' (anything else).
+// condition), 'quiet' (`quietMs` was given and the page stopped changing with the
+// condition still false — waiting longer is unlikely to help), 'error'
+// (anything else).
 export type WaitReason =
-  'invalid_selector' | 'bad_ref' | 'timeout' | 'domain_not_allowed' | 'not_loaded' | 'error';
+  | 'invalid_selector'
+  | 'bad_ref'
+  | 'timeout'
+  | 'quiet'
+  | 'domain_not_allowed'
+  | 'not_loaded'
+  | 'error';
 
 export type WaitOutcome = {
   found: boolean;
@@ -59,6 +99,8 @@ export type WaitOutcome = {
   timeoutMs?: number;
   error?: string;
   reason?: WaitReason;
+  /** Which of an ANY-OF `text` array was found (the array form only). */
+  matchedText?: string;
   /** The wait got less than the timeoutMs asked for: the action before it
    * (a slow page load) had spent that much of the call's budget. */
   budgetLimited?: true;
@@ -88,7 +130,7 @@ export function budgetWaitSpec(
  * selector / query (text waits, older paths) still read as invalid_selector.
  * Conservative: only a clear selector-query rejection becomes 'invalid_selector',
  * everything unrecognised stays the generic 'error'. */
-export function classifyWaitError(e: unknown): Exclude<WaitReason, 'timeout'> {
+export function classifyWaitError(e: unknown): Exclude<WaitReason, 'timeout' | 'quiet'> {
   if (e instanceof BridgeError && e.code === 'bad_ref') return 'bad_ref';
   // The page left the allowlist mid-wait. Folded like any other wait failure
   // (the action it followed still happened), but named — "the tab is somewhere
@@ -107,6 +149,79 @@ export function parseTimeoutMs(raw: unknown, tool: string): number {
   return Math.min(t, MAX_TIMEOUT_MS);
 }
 
+/** `text`: a string, or an ANY-OF array of 1..MAX_WAIT_TEXTS non-empty strings.
+ * An empty or absent string means "no text condition"; a malformed ARRAY is
+ * refused — dropping a bad entry would quietly wait for something else. */
+function parseWaitText(raw: unknown, tool: string): string | string[] | null {
+  if (typeof raw === 'string') return raw === '' ? null : raw;
+  if (!Array.isArray(raw)) return null;
+  if (
+    raw.length < 1 ||
+    raw.length > MAX_WAIT_TEXTS ||
+    !raw.every((t) => typeof t === 'string' && t !== '')
+  ) {
+    throw new BridgeError(
+      'bad_args',
+      `${tool}: text as an array must hold 1..${MAX_WAIT_TEXTS} non-empty strings (any of them)`,
+    );
+  }
+  return [...(raw as string[])];
+}
+
+function parseQuietMs(raw: unknown, tool: string): number | undefined {
+  if (raw === undefined) return undefined;
+  if (
+    typeof raw !== 'number' ||
+    !Number.isInteger(raw) ||
+    raw < MIN_QUIET_MS ||
+    raw > MAX_QUIET_MS
+  ) {
+    throw new BridgeError(
+      'bad_args',
+      `${tool}: quietMs must be an integer ${MIN_QUIET_MS}..${MAX_QUIET_MS}`,
+    );
+  }
+  return raw;
+}
+
+/** What to wait for, parsed once for the embedded `waitFor` and the standalone
+ * `wait_for` so the two cannot drift. `missing` is the message for a wait that
+ * names nothing to wait for. Pure. */
+export function parseWaitSpec(o: Record<string, unknown>, tool: string, missing: string): WaitSpec {
+  const selector = typeof o.selector === 'string' && o.selector !== '' ? o.selector : null;
+  const text = parseWaitText(o.text, tool);
+  const quietMs = parseQuietMs(o.quietMs, tool);
+  const absent = o.absent === true;
+  let timeoutMs = parseTimeoutMs(o.timeoutMs, tool);
+  if (selector === null && text === null) {
+    // A condition that was given but is empty is not "no condition": with
+    // quietMs it would report success for something that was never checked.
+    const given = [o.selector, o.text].some((v) => v !== undefined && v !== null);
+    if (quietMs === undefined || given) throw new BridgeError('bad_args', missing);
+    if (absent) {
+      throw new BridgeError(
+        'bad_args',
+        `${tool}: absent needs a selector and/or text — quietMs alone waits for the page to go quiet`,
+      );
+    }
+    // Same rule as settle: a window that cannot fit its timeout would call a
+    // static page busy. Given explicitly it is the caller's contradiction;
+    // defaulted, it is ours to fix.
+    const need = minSettleTimeoutMs(quietMs);
+    if (timeoutMs < need) {
+      if (o.timeoutMs !== undefined) {
+        throw new BridgeError(
+          'bad_args',
+          `${tool}: timeoutMs ${timeoutMs} cannot fit a ${quietMs} ms quiet window — ` +
+            `use timeoutMs >= ${need} or a smaller quietMs`,
+        );
+      }
+      timeoutMs = need;
+    }
+  }
+  return { selector, text, timeoutMs, absent, ...(quietMs === undefined ? {} : { quietMs }) };
+}
+
 /** Parse the embedded `waitFor` argument of action tools. Returns null when
  * absent; throws `bad_args` on a malformed shape so typos fail loudly
  * instead of silently skipping the wait. */
@@ -115,21 +230,14 @@ export function parseWaitFor(raw: unknown, tool: string): WaitSpec | null {
   if (typeof raw !== 'object' || Array.isArray(raw)) {
     throw new BridgeError(
       'bad_args',
-      `${tool}: waitFor must be an object {selector?, text?, timeoutMs?, absent?}`,
+      `${tool}: waitFor must be an object {selector?, text?, timeoutMs?, absent?, quietMs?}`,
     );
   }
-  const o = raw as Record<string, unknown>;
-  const selector = typeof o.selector === 'string' && o.selector !== '' ? o.selector : null;
-  const text = typeof o.text === 'string' && o.text !== '' ? o.text : null;
-  if (!selector && !text) {
-    throw new BridgeError('bad_args', `${tool}: waitFor needs selector and/or text`);
-  }
-  return {
-    selector,
-    text,
-    timeoutMs: parseTimeoutMs(o.timeoutMs, tool),
-    absent: o.absent === true,
-  };
+  return parseWaitSpec(
+    raw as Record<string, unknown>,
+    tool,
+    `${tool}: waitFor needs selector and/or text (or quietMs)`,
+  );
 }
 
 /** `unknown` = no trustworthy reading this tick (the probe threw in the page,
@@ -176,14 +284,62 @@ export const SELECTOR_VISIBILITY_FN =
   'function(selector) { return (' + anyMatchVisible.toString() + ')(this, selector); }';
 
 const WAIT_GROUP = 'sallyport-wait';
+/** The load-time watcher's handles live apart from WAIT_GROUP: one it abandoned
+ * is released only when a busy renderer finally answers, possibly while the
+ * embedded wait after it is using its own. */
+const LOAD_WAIT_GROUP = 'sallyport-load-wait';
+
+/** A wait's line to the page. Probes are RENDERER-answered, so a page frozen on
+ * an alert() or a busy loop leaves one pending for good; the wait stops waiting
+ * for it (`raceDeadline`), which does not cancel it. `closed` is set at that
+ * moment, and from then on a late answer can send nothing more. */
+type Channel = { tabId: number; group: string; closed: boolean; used?: true };
+
+/** The page did not answer a probe inside the wait's own time. */
+class ProbeTimeout extends Error {}
+
+function send<T>(ch: Channel, method: string, params: Record<string, unknown>): Promise<T> {
+  if (ch.closed) return Promise.reject(new ProbeTimeout());
+  ch.used = true;
+  return cdp<T>(ch.tabId, method, params);
+}
+
+/** Renderer-answered clean-up is waited for only this long, and not at all once
+ * the page has proved it does not answer. It is sent either way. */
+const CLEANUP_DEADLINE_MS = 1_000;
+
+async function boundedCleanup(work: Promise<unknown>, hung: boolean): Promise<void> {
+  // A closed tab or detached debugger has already released its objects.
+  const quiet = work.catch(() => {});
+  if (hung) return;
+  await raceDeadline(quiet, CLEANUP_DEADLINE_MS, () => new ProbeTimeout()).catch(() => {});
+}
+
+/** `attach()`, bounded. Beyond the attachment itself it re-asserts keep-awake
+ * and the capture settings, and those commands are RENDERER-answered: on a page
+ * frozen by an alert() they never return, and a wait — or the very navigate
+ * meant to get the tab out of there — used to hang on them before its own
+ * bounds applied. Past the deadline the caller goes on; a refused attach still
+ * throws. */
+export async function attachBounded(tabId: number, startedAt?: number): Promise<void> {
+  try {
+    await raceDeadline(
+      attach(tabId),
+      attachDeadlineMs(startedAt, Date.now()),
+      () => new ProbeTimeout(),
+    );
+  } catch (e) {
+    if (!(e instanceof ProbeTimeout)) throw e;
+  }
+}
 
 async function nodeVisibility(
-  tabId: number,
+  ch: Channel,
   params: Record<string, unknown>,
 ): Promise<SelectorVisibility> {
   try {
-    const box = await cdp<{ model?: { width: number; height: number } }>(
-      tabId,
+    const box = await send<{ model?: { width: number; height: number } }>(
+      ch,
       'DOM.getBoxModel',
       params,
     );
@@ -206,7 +362,8 @@ async function nodeVisibility(
  * (named `invalid_selector` in an embedded wait), never a silent timeout.
  *
  * An `@eN` names one node, and is checked browser-side (`DOM.getBoxModel`). */
-async function selectorVisibility(tabId: number, selector: string): Promise<SelectorVisibility> {
+async function selectorVisibility(ch: Channel, selector: string): Promise<SelectorVisibility> {
+  const { tabId } = ch;
   if (isRef(selector)) {
     const r = getRef(tabId, selector);
     if (!r) {
@@ -215,7 +372,7 @@ async function selectorVisibility(tabId: number, selector: string): Promise<Sele
         `wait: unknown ref "${selector}" for tab ${tabId} — run snapshot first`,
       );
     }
-    const v = await nodeVisibility(tabId, { backendNodeId: r.backendDOMNodeId });
+    const v = await nodeVisibility(ch, { backendNodeId: r.backendDOMNodeId });
     if (v === 'destroyed') return v;
     // AFTER the box-model read (it may have reached the new document), and on
     // EVERY tick: the page can navigate at any point of a 30 s wait. A ref whose
@@ -228,14 +385,14 @@ async function selectorVisibility(tabId: number, selector: string): Promise<Sele
   }
   let v: unknown;
   try {
-    const doc = await cdp<{ result?: { objectId?: string }; exceptionDetails?: unknown }>(
-      tabId,
+    const doc = await send<{ result?: { objectId?: string }; exceptionDetails?: unknown }>(
+      ch,
       'Runtime.evaluate',
-      { expression: 'document', objectGroup: WAIT_GROUP },
+      { expression: 'document', objectGroup: ch.group },
     );
     if (doc.exceptionDetails || !doc.result?.objectId) return 'unknown';
-    const out = await cdp<{ result?: { value?: unknown }; exceptionDetails?: unknown }>(
-      tabId,
+    const out = await send<{ result?: { value?: unknown }; exceptionDetails?: unknown }>(
+      ch,
       'Runtime.callFunctionOn',
       {
         objectId: doc.result.objectId,
@@ -279,26 +436,28 @@ export const VISIBLE_TEXT_FN =
   ' }' +
   " return this.innerText || ''; }";
 
-/** Does the page's visible text contain `text`? `null` = no reading this tick
- * (a navigation took the document between the two calls): neither present
- * nor, under `absent`, gone. Re-resolves <body> on every poll — SPAs replace
- * it. */
-async function textPresent(tabId: number, text: string): Promise<boolean | null> {
+/** Which of `texts` does the page's visible text contain (the first, in the
+ * order given; `false` = none)? One page read answers for all of them. `null` =
+ * no reading this tick (a navigation took the document between the two calls):
+ * neither present nor, under `absent`, gone. Re-resolves <body> on every poll —
+ * SPAs replace it. */
+async function textPresent(ch: Channel, texts: string[]): Promise<string | false | null> {
   try {
-    const body = await cdp<{ result?: { objectId?: string }; exceptionDetails?: unknown }>(
-      tabId,
+    const body = await send<{ result?: { objectId?: string }; exceptionDetails?: unknown }>(
+      ch,
       'Runtime.evaluate',
-      { expression: 'document.body', objectGroup: WAIT_GROUP },
+      { expression: 'document.body', objectGroup: ch.group },
     );
     if (body.exceptionDetails) return null;
     if (!body.result?.objectId) return false; // no body yet: no text on the page
-    const out = await cdp<{ result?: { value?: unknown }; exceptionDetails?: unknown }>(
-      tabId,
+    const out = await send<{ result?: { value?: unknown }; exceptionDetails?: unknown }>(
+      ch,
       'Runtime.callFunctionOn',
       { objectId: body.result.objectId, functionDeclaration: VISIBLE_TEXT_FN, returnByValue: true },
     );
     const value = out.exceptionDetails ? undefined : out.result?.value;
-    return typeof value === 'string' ? value.includes(text) : null;
+    if (typeof value !== 'string') return null;
+    return texts.find((t) => value.includes(t)) ?? false;
   } catch (e) {
     if (looksLikeLostContextError(e)) return null;
     throw e;
@@ -317,7 +476,8 @@ async function textPresent(tabId: number, text: string): Promise<boolean | null>
  *
  * Fail-OPEN on anything else: an unrecognised rejection falls through to the
  * poll loop exactly as before, rather than being relabelled a stale ref. */
-async function ensureRefStillExists(tabId: number, ref: string): Promise<void> {
+async function ensureRefStillExists(ch: Channel, ref: string): Promise<void> {
+  const { tabId } = ch;
   const r = getRef(tabId, ref);
   if (!r) {
     throw new BridgeError(
@@ -332,7 +492,7 @@ async function ensureRefStillExists(tabId: number, ref: string): Promise<void> {
   // (An `absent` wait never comes here; it still ends when the node is gone.)
   if (r.loaderId === null) throw unverifiedRefError('wait', ref);
   try {
-    await cdp(tabId, 'DOM.describeNode', { backendNodeId: r.backendDOMNodeId });
+    await send(ch, 'DOM.describeNode', { backendNodeId: r.backendDOMNodeId });
   } catch (e) {
     if (looksLikeMissingNodeError(e)) throw staleRefError('wait', ref);
     return; // fail-open, as above: the loop's own per-tick check still runs
@@ -345,44 +505,96 @@ async function ensureRefStillExists(tabId: number, ref: string): Promise<void> {
   }
 }
 
+/** One tick's verdict on the condition. `null` = no trustworthy reading: not
+ * present, not gone, and no ground for giving up either. */
+type Reading = { holds: boolean | null; matchedText?: string };
+
+async function readCondition(ch: Channel, spec: WaitSpec): Promise<Reading> {
+  const texts = spec.text === null ? null : typeof spec.text === 'string' ? [spec.text] : spec.text;
+  const sel = spec.selector === null ? null : await selectorVisibility(ch, spec.selector);
+  if (spec.absent) {
+    // Gone-condition: selector invisible/detached AND no text on page. An
+    // unreadable tick (`unknown`, text `null`) is never proof of absence.
+    if (sel === 'visible') return { holds: false };
+    if (sel === 'unknown') return { holds: null };
+    if (texts === null) return { holds: true };
+    const text = await textPresent(ch, texts);
+    return { holds: text === null ? null : text === false };
+  }
+  if (sel === 'destroyed') throw staleRefError('wait', spec.selector!);
+  if (sel === 'navigated') throw navigatedRefError('wait', spec.selector!);
+  // Short-circuit: skip the text probe while the selector is failing.
+  if (sel === 'hidden') return { holds: false };
+  if (sel === 'unknown') return { holds: null };
+  if (texts === null) return { holds: true };
+  const text = await textPresent(ch, texts);
+  if (text === null || text === false) return { holds: text };
+  return { holds: true, ...(Array.isArray(spec.text) ? { matchedText: text } : {}) };
+}
+
 /** Poll until the spec holds (AND across given conditions; `absent` inverts
  * both). A timeout is NOT an error: returns {found:false, elapsedMs} so the
- * caller decides what to do next. */
-/** `seen.url` is set to the url of the page each tick actually read (the
+ * caller decides what to do next.
+ *
+ * `seen.url` is set to the url of the page each tick actually read (the
  * re-gate's answer), so a caller can report where the wait ENDED, not where
- * it began. */
+ * it began.
+ *
+ * A page that never answers a probe costs the wait its own timeout (plus
+ * PROBE_GRACE_MS), not the whole call. */
 export async function pollFor(
   tabId: number,
   spec: WaitSpec,
   seen?: { url?: string },
 ): Promise<WaitOutcome> {
   const usesHandles = spec.text !== null || (spec.selector !== null && !isRef(spec.selector));
-  if (!usesHandles) return pollLoop(tabId, spec, seen);
+  const ch: Channel = { tabId, group: WAIT_GROUP, closed: false };
+  const watch = spec.quietMs === undefined ? null : quiescenceWatch(tabId);
+  const start = Date.now();
   try {
-    return await pollLoop(tabId, spec, seen);
+    return await pollLoop(ch, spec, start, watch, seen);
+  } catch (e) {
+    if (!(e instanceof ProbeTimeout)) throw e;
+    ch.closed = true;
+    const elapsedMs = Date.now() - start;
+    return { found: false, elapsedMs, timeoutMs: spec.timeoutMs, reason: 'timeout' };
   } finally {
+    const hung = ch.closed;
+    ch.closed = true;
+    if (watch) await watch.dispose(hung);
     // One `document`/`body` handle per tick, all in this group.
-    try {
-      await cdp(tabId, 'Runtime.releaseObjectGroup', { objectGroup: WAIT_GROUP });
-    } catch {
-      // A closed tab or detached debugger has already released its objects.
+    if (usesHandles) {
+      await boundedCleanup(
+        cdp(tabId, 'Runtime.releaseObjectGroup', { objectGroup: WAIT_GROUP }),
+        hung,
+      );
     }
   }
 }
 
 async function pollLoop(
-  tabId: number,
+  ch: Channel,
   spec: WaitSpec,
+  start: number,
+  watch: QuiescenceWatch | null,
   seen?: { url?: string },
 ): Promise<WaitOutcome> {
+  const { tabId } = ch;
+  const answered = <T>(p: Promise<T>): Promise<T> =>
+    raceDeadline(
+      p,
+      Math.max(0, spec.timeoutMs - (Date.now() - start)) + PROBE_GRACE_MS,
+      () => new ProbeTimeout(),
+    );
+  const quietAlone = spec.selector === null && spec.text === null;
+  let quiet = INITIAL_SETTLE_STATE;
   // Only for the PRESENT condition. Under `absent:true` a destroyed node is
   // precisely what is being waited for, and the loop below already reports it
   // as found — turning it into an error there would break the tool.
   if (!spec.absent && spec.selector !== null && isRef(spec.selector)) {
-    await ensureRefStillExists(tabId, spec.selector);
+    await answered(ensureRefStillExists(ch, spec.selector));
   }
-  const start = Date.now();
-  for (;;) {
+  for (let tick = 0; ; tick++) {
     // Re-gate BEFORE every probe. A wait runs for up to 30 s and the page is
     // free to navigate under it — most ordinarily because the click that
     // preceded this wait followed a link off-site. One entry check must not
@@ -390,28 +602,224 @@ async function pollLoop(
     // (invariant #3); `find` already worked this way.
     const url = await ensureStillAllowed(tabId);
     if (seen) seen.url = url;
-    let ok: boolean;
-    const sel = spec.selector === null ? null : await selectorVisibility(tabId, spec.selector);
-    if (spec.absent) {
-      // Gone-condition: selector invisible/detached AND text not on page. An
-      // unreadable tick (`unknown`, text `null`) is never proof of absence.
-      const selGone =
-        sel === null || sel === 'hidden' || sel === 'destroyed' || sel === 'navigated';
-      const text = !selGone || spec.text === null ? false : await textPresent(tabId, spec.text);
-      ok = selGone && text === false;
-    } else {
-      if (sel === 'destroyed') throw staleRefError('wait', spec.selector!);
-      if (sel === 'navigated') throw navigatedRefError('wait', spec.selector!);
-      const selOk = sel === null || sel === 'visible';
-      // Short-circuit: skip the text probe while the selector is failing.
-      ok = selOk && (spec.text === null || (await textPresent(tabId, spec.text)) === true);
+    const readAt = Date.now();
+    const { holds, matchedText }: Reading = quietAlone
+      ? { holds: false }
+      : await answered(readCondition(ch, spec));
+    const probeMs = Date.now() - readAt;
+    if (holds === true) {
+      return {
+        found: true,
+        elapsedMs: Date.now() - start,
+        ...(matchedText === undefined ? {} : { matchedText }),
+      };
+    }
+    let closesIn: number | null = null;
+    if (watch) {
+      // Sampled AFTER the condition: an unchanged counter then says nothing has
+      // moved since before this tick's reading, so "still false" is current.
+      let sig = await answered(watch.sample());
+      const at = performance.now();
+      // A tab that is loading is not a page with nothing more to render: its
+      // scripts may not have run (navigate, reload), or the click before this
+      // wait has started a navigation the old, perfectly still document knows
+      // nothing about. The window opens only once the tab is done.
+      if ((await getTabOrGone(tabId)).status === 'loading') sig = null;
+      const step = advanceSettle(quiet, sig, at, spec.quietMs!);
+      quiet = step.state;
+      // An unread condition (`null`) is not a false one: keep going.
+      if (step.settled && holds === false) {
+        const elapsedMs = Date.now() - start;
+        return quietAlone
+          ? { found: true, elapsedMs }
+          : { found: false, elapsedMs, reason: 'quiet' };
+      }
+      if (quiet.stableSince !== null) {
+        closesIn = Math.ceil(quiet.stableSince + spec.quietMs! - performance.now());
+      }
     }
     const elapsedMs = Date.now() - start;
-    if (ok) return { found: true, elapsedMs };
-    if (elapsedMs + POLL_MS > spec.timeoutMs) {
+    let delay = nextPollDelay(tick, spec.absent, probeMs);
+    // A window that closes before the next tick gets its closing sample then,
+    // so a static page is never called busy for a few ms of tick latency.
+    if (closesIn !== null && closesIn > 0) delay = Math.min(delay, closesIn);
+    if (elapsedMs + delay > spec.timeoutMs) {
       return { found: false, elapsedMs, timeoutMs: spec.timeoutMs, reason: 'timeout' };
     }
-    await new Promise((r) => setTimeout(r, POLL_MS));
+    await new Promise((r) => setTimeout(r, delay));
+  }
+}
+
+// --- a condition that comes true before the page has finished loading --------
+
+/** May a navigate/reload go on as soon as this condition holds, without the tab
+ * reaching 'complete'? Only something that must be PRESENT: "gone" is trivially
+ * true of a page that has not rendered yet, and quiet says nothing before the
+ * scripts ran. Not an `@eN` either: it names a node of the page being left. */
+export function canMatchWhileLoading(spec: WaitSpec | null): spec is WaitSpec {
+  if (!spec || spec.absent) return false;
+  if (spec.selector !== null && isRef(spec.selector)) return false;
+  return spec.selector !== null || spec.text !== null;
+}
+
+export type LoadMatch = {
+  wait: WaitOutcome;
+  /** The tab had not reached 'complete' when the condition held. */
+  stillLoading: boolean;
+};
+
+export type LoadWatch = {
+  /** The match, or null when the watcher stopped or cannot tell. Never rejects. */
+  matched: Promise<LoadMatch | null>;
+  stop: () => void;
+};
+
+/** While nothing has committed a tick is one `chrome.tabs.get`. */
+const UNCOMMITTED_POLL_MS = 100;
+
+/** Watch a navigation that was just ISSUED for the moment its new document
+ * satisfies `spec`. Runs beside the page-load wait and only ever shortens it.
+ *
+ * `leaving` is the loader id of the document being replaced, read before the
+ * navigation was issued; null for a tab this call created, which has none. The
+ * old document stays live while the navigation is provisional and often holds
+ * the very text waited for (a nav link, "back"), so a reading counts only when:
+ *  - the tab has no `pendingUrl` — the navigation is no longer provisional
+ *    (this is also what tells our navigation from one the old page had started
+ *    itself and committed in between);
+ *  - the loader id is known and is not `leaving` — and is the SAME after the
+ *    reading as before it, so the document that was checked is the one read;
+ *  - the document has fired DOMContentLoaded (`documentReady`).
+ *
+ * Every tick re-gates the url first (#3). A page off the allowlist is not read
+ * and does not end the watch: the address a redirect chain passes through says
+ * nothing about where it ends, so the verdict stays where it always was, with
+ * the embedded wait after 'complete'. The same goes for anything unexpected (no
+ * debugger, a malformed selector, a closed tab): the watcher just retires, and
+ * the ordinary path reports it.
+ *
+ * `elapsedMs` counts from the first tick that saw the new document, not from
+ * the navigation: it is the time spent on the condition, not on the server. */
+export function watchNewDocument(
+  tabId: number,
+  spec: WaitSpec,
+  leaving: string | null,
+  startedAt?: number,
+): LoadWatch {
+  const ch: Channel = { tabId, group: LOAD_WAIT_GROUP, closed: false };
+  let wake: (() => void) | null = null;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const pause = (ms: number): Promise<void> =>
+    new Promise((resolve) => {
+      wake = resolve;
+      timer = setTimeout(resolve, ms);
+    });
+
+  const run = async (): Promise<LoadMatch | null> => {
+    let current: string | null = null; // the new document being polled …
+    let since = 0; // … when it was first seen …
+    let tick = 0; // … and how often it has been read
+    let delay = UNCOMMITTED_POLL_MS / 2;
+    for (;;) {
+      await pause(delay);
+      if (ch.closed) return null;
+      delay = UNCOMMITTED_POLL_MS;
+      const tab = await getTabOrGone(tabId);
+      if (!settledOnPage(tab)) continue;
+      const readAt = Date.now();
+      const before = await mainFrameLoaderId(tabId, startedAt);
+      if (before === null || before === leaving) continue;
+      // Gated on a url read AFTER the loader id: it then belongs to that
+      // document or a later one, and the loader check behind the reading rules
+      // the later one out. The other way round, a redirect committing between
+      // the two was read under the previous page's approval.
+      if (!(await stillReadable(tabId)) || ch.closed) continue;
+      if (before !== current) {
+        current = before;
+        since = readAt;
+        tick = 0;
+      }
+      const reading = (await documentReady(ch)) ? await readCondition(ch, spec) : null;
+      // On a page still loading, never take more of the main thread than is
+      // left to it: these reads force layout.
+      const spent = Date.now() - readAt;
+      delay = Math.max(nextPollDelay(tick++, false, spent), spent);
+      if (reading?.holds !== true || ch.closed) continue;
+      if ((await mainFrameLoaderId(tabId, startedAt)) !== before) continue;
+      // A page already on its way elsewhere is not where the navigation ends.
+      const now = await stillReadable(tabId);
+      if (!now) continue;
+      const { matchedText } = reading;
+      return {
+        wait: {
+          found: true,
+          elapsedMs: Date.now() - since,
+          ...(matchedText === undefined ? {} : { matchedText }),
+        },
+        stillLoading: now.status !== 'complete',
+      };
+    }
+  };
+
+  const matched = run()
+    .catch(() => null)
+    .finally(() => {
+      ch.closed = true;
+      if (!ch.used) return; // a page that loaded at once was never probed
+      void boundedCleanup(
+        cdp(tabId, 'Runtime.releaseObjectGroup', { objectGroup: LOAD_WAIT_GROUP }),
+        true,
+      );
+    });
+  return {
+    matched,
+    stop: () => {
+      ch.closed = true;
+      clearTimeout(timer);
+      wake?.();
+    },
+  };
+}
+
+/** Has the tab committed to a page, with no other navigation under way? */
+function settledOnPage(tab: chrome.tabs.Tab): boolean {
+  return !!tab.url && tab.url !== 'about:blank' && !tab.pendingUrl;
+}
+
+/** The tab as it is now, or null unless it sits on a page we may read (#3). */
+async function stillReadable(tabId: number): Promise<chrome.tabs.Tab | null> {
+  const tab = await getTabOrGone(tabId);
+  if (!settledOnPage(tab)) return null;
+  try {
+    await ensureAllowed(tab.url);
+  } catch (e) {
+    if (e instanceof BridgeError && e.code === 'domain_not_allowed') return null;
+    throw e;
+  }
+  return tab;
+}
+
+/** Fixed literal. DOMContentLoaded, not `readyState: 'interactive'`: that one
+ * comes BEFORE the deferred and module scripts run, i.e. before a server-
+ * rendered page has its handlers, and a click on such a button is a silent
+ * no-op reported as success. */
+export const DOCUMENT_READY_PROBE =
+  "(() => { const n = performance.getEntriesByType('navigation')[0];" +
+  " return n ? n.domContentLoadedEventEnd > 0 : document.readyState === 'complete'; })()";
+
+/** Is the document parsed and its deferred scripts run? A page may shadow what
+ * the probe reads; it can only hurry or delay a look at itself. */
+async function documentReady(ch: Channel): Promise<boolean> {
+  try {
+    const r = await send<{ result?: { value?: unknown }; exceptionDetails?: unknown }>(
+      ch,
+      'Runtime.evaluate',
+      { expression: DOCUMENT_READY_PROBE, objectGroup: ch.group, returnByValue: true },
+    );
+    return !r.exceptionDetails && r.result?.value === true;
+  } catch (e) {
+    if (looksLikeLostContextError(e)) return false;
+    throw e;
   }
 }
 
@@ -523,20 +931,17 @@ export function advanceSettle(
  * the page threw during creation (a shadowed `MutationObserver`), or a
  * navigation is mid-commit. The caller treats that as a reading-less tick and
  * simply tries again next tick. */
-async function createObserver(
-  tabId: number,
-  objectGroup: string,
-  root: string | undefined,
-): Promise<string | undefined> {
+async function createObserver(ch: Channel, root: string | undefined): Promise<string | undefined> {
+  const objectGroup = ch.group;
   try {
     type Created = { result: { objectId?: string }; exceptionDetails?: unknown };
     const created =
       root === undefined
-        ? await cdp<Created>(tabId, 'Runtime.evaluate', {
+        ? await send<Created>(ch, 'Runtime.evaluate', {
             expression: CREATE_QUIESCENCE_PROBE,
             objectGroup,
           })
-        : await cdp<Created>(tabId, 'Runtime.callFunctionOn', {
+        : await send<Created>(ch, 'Runtime.callFunctionOn', {
             objectId: root,
             functionDeclaration: OBSERVE_ELEMENT_FN,
             objectGroup,
@@ -549,9 +954,16 @@ async function createObserver(
   }
 }
 
-/** Wait for a quiet interval in the top-level document's DOM. The observer
- * catches changes between polls, including equal-length edits and changes
- * reverted before the next tick. Every read re-checks the domain allowlist.
+type QuiescenceWatch = {
+  /** The mutation counter, or null for no reading this tick. */
+  sample: () => Promise<Signal | null>;
+  live: () => boolean;
+  /** Stop the observer and free its handle. `hung` = the page has stopped
+   * answering: send it, don't wait for it. */
+  dispose: (hung: boolean) => Promise<void>;
+};
+
+/** One wait's quiescence observer, re-created whenever its document dies.
  *
  * The observer lives in ONE document: a navigation mid-wait (click → settle on
  * a submit button, a reveal step that loads a page) destroys it along with its
@@ -563,6 +975,72 @@ async function createObserver(
  * A `root` element dies with its document too, and there is no re-resolving it
  * from here — so a scoped wait whose creation fails or whose context is lost
  * falls back to watching the whole (new) document: stricter, never blinder. */
+function quiescenceWatch(tabId: number, scope?: string): QuiescenceWatch {
+  // Per-tab tool serialisation prevents overlapping waits in this group.
+  const ch: Channel = { tabId, group: 'sallyport-settle', closed: false };
+  let root = scope;
+  let objectId: string | undefined;
+  let creating: Promise<string | undefined> | null = null;
+  return {
+    live: () => objectId !== undefined,
+    async sample() {
+      if (objectId === undefined) {
+        creating = createObserver(ch, root);
+        objectId = await creating;
+        creating = null;
+        if (objectId === undefined) root = undefined;
+      }
+      if (objectId === undefined) return null;
+      try {
+        const out = await send<{ result: { value?: unknown }; exceptionDetails?: unknown }>(
+          ch,
+          'Runtime.callFunctionOn',
+          {
+            objectId,
+            functionDeclaration: 'function() { return this.sample(); }',
+            returnByValue: true,
+          },
+        );
+        const value = out.exceptionDetails ? undefined : out.result.value;
+        if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) return value;
+        // An expired observer answers null for good: replace it next tick.
+        if (value === null) objectId = undefined;
+      } catch (e) {
+        if (!looksLikeLostContextError(e)) throw e;
+        objectId = undefined; // its document is gone; observe the new one next tick
+        root = undefined;
+      }
+      return null;
+    },
+    async dispose(hung) {
+      ch.closed = true;
+      const work = async (): Promise<void> => {
+        // A creation the wait gave up on may still land: stop that one as well,
+        // when the page gets round to answering.
+        const id = creating ? await creating.catch(() => undefined) : objectId;
+        try {
+          if (id) {
+            await cdp(tabId, 'Runtime.callFunctionOn', {
+              objectId: id,
+              functionDeclaration: 'function() { this.stop(); }',
+              returnByValue: true,
+            });
+          }
+        } catch {
+          // Navigation or detach may already have destroyed the observer.
+        }
+        await cdp(tabId, 'Runtime.releaseObjectGroup', { objectGroup: ch.group });
+      };
+      await boundedCleanup(work(), hung);
+    },
+  };
+}
+
+/** Wait for a quiet interval in the top-level document's DOM. The observer
+ * catches changes between polls, including equal-length edits and changes
+ * reverted before the next tick. Every read re-checks the domain allowlist.
+ * A page that never answers costs the wait its own timeout (plus
+ * PROBE_GRACE_MS) and reads as not settled. */
 export async function settleFor(
   tabId: number,
   spec: SettleSpec,
@@ -570,40 +1048,17 @@ export async function settleFor(
 ): Promise<SettleOutcome> {
   const start = performance.now();
   let state = INITIAL_SETTLE_STATE;
-  let objectId: string | undefined;
-  let root = spec.root;
-  // Per-tab tool serialisation prevents overlapping waits in this group.
-  const objectGroup = 'sallyport-settle';
+  let hung = false;
+  const watch = quiescenceWatch(tabId, spec.root);
   try {
     for (;;) {
       const url = await ensureStillAllowed(tabId);
       if (seen) seen.url = url;
-      if (objectId === undefined) {
-        objectId = await createObserver(tabId, objectGroup, root);
-        if (objectId === undefined) root = undefined;
-      }
-      let sig: Signal | null = null;
-      if (objectId !== undefined) {
-        try {
-          const out = await cdp<{ result: { value?: unknown }; exceptionDetails?: unknown }>(
-            tabId,
-            'Runtime.callFunctionOn',
-            {
-              objectId,
-              functionDeclaration: 'function() { return this.sample(); }',
-              returnByValue: true,
-            },
-          );
-          const value = out.exceptionDetails ? undefined : out.result.value;
-          if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) sig = value;
-          // An expired observer answers null for good: replace it next tick.
-          else if (value === null) objectId = undefined;
-        } catch (e) {
-          if (!looksLikeLostContextError(e)) throw e;
-          objectId = undefined; // its document is gone; observe the new one next tick
-          root = undefined;
-        }
-      }
+      const sig = await raceDeadline(
+        watch.sample(),
+        Math.max(0, spec.timeoutMs - (performance.now() - start)) + PROBE_GRACE_MS,
+        () => new ProbeTimeout(),
+      );
       const now = performance.now();
       const step = advanceSettle(state, sig, now, spec.stableMs);
       state = step.state;
@@ -623,28 +1078,17 @@ export async function settleFor(
         // No live observer on the last tick: the context may have died with a
         // CLOSED tab, not a navigation — the gate says so (tab_gone) instead of
         // an ordinary "never quiesced".
-        if (objectId === undefined) await ensureStillAllowed(tabId);
+        if (!watch.live()) await ensureStillAllowed(tabId);
         return { settled: false, elapsedMs: Math.round(elapsedMs) };
       }
       await new Promise((r) => setTimeout(r, POLL_MS));
     }
+  } catch (e) {
+    if (!(e instanceof ProbeTimeout)) throw e;
+    hung = true;
+    return { settled: false, elapsedMs: Math.round(performance.now() - start) };
   } finally {
-    try {
-      if (objectId) {
-        await cdp(tabId, 'Runtime.callFunctionOn', {
-          objectId,
-          functionDeclaration: 'function() { this.stop(); }',
-          returnByValue: true,
-        });
-      }
-    } catch {
-      // Navigation or detach may already have destroyed the observer.
-    }
-    try {
-      await cdp(tabId, 'Runtime.releaseObjectGroup', { objectGroup });
-    } catch {
-      // A closed tab or detached debugger has already released its objects.
-    }
+    await watch.dispose(hung);
   }
 }
 

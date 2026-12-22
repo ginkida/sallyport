@@ -28,7 +28,7 @@
 
 import { matchAllowlist } from '../allowlist.js';
 import { getAllowlist } from '../storage.js';
-import { attach, cdp } from './cdp.js';
+import { cdp } from './cdp.js';
 import { clearArmedDialog } from './dialog-capture.js';
 import { BridgeError } from './errors.js';
 import { ensureAllowed } from './gates.js';
@@ -36,7 +36,7 @@ import { getEpoch, isBrokerMode } from './ownership.js';
 import { parseObserve, runObserve } from './observe.js';
 import { disarmBeforeUnload, quietLeaveApproved, rearmIfSameDocument } from './quiet-leave.js';
 import { loadTimeoutMs } from './budget.js';
-import { parseWaitFor, runEmbeddedWait } from './poll.js';
+import { attachBounded, parseWaitFor, runEmbeddedWait } from './poll.js';
 import { resetRefsForTab } from './refs.js';
 import { getTabOrGone, resolveTab, waitForLoad } from './tabs.js';
 import type { Tool } from './types.js';
@@ -167,7 +167,7 @@ export const historyGo: Tool = async (args, ctx) => {
   // destroys the current page, so a non-allowlisted one is refused. The
   // destination gate lives in planHistoryHop.
   await ensureAllowed(tab.url, list);
-  await attach(tab.id!);
+  await attachBounded(tab.id!, ctx?.startedAt);
   const hist = await cdp<NavigationHistory>(tab.id!, 'Page.getNavigationHistory');
   const isAllowed = (url: string): boolean => matchAllowlist(url, list).matched;
   const target = planHistoryHop(
