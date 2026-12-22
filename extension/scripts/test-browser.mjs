@@ -587,6 +587,8 @@ try {
       '--disable-sync',
       '--metrics-recording-only',
       '--remote-debugging-port=0',
+      // Without it macOS asks the human for their keychain password on every launch.
+      '--use-mock-keychain',
       `--user-data-dir=${profileDir}`,
       `--disable-extensions-except=${extensionDir}`,
       `--load-extension=${extensionDir}`,
