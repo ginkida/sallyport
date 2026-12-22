@@ -120,6 +120,13 @@ describe('parsing', () => {
     }
   });
 
+  it('refuses quietMs beside a condition that was given but is empty', () => {
+    for (const bad of [{ text: '' }, { text: 42 }, { selector: '' }, { selector: '', text: '' }]) {
+      expect(() => spec({ ...bad, quietMs: 500 })).toThrow();
+    }
+    expect(spec({ text: null, quietMs: 500 })).toMatchObject({ text: null, quietMs: 500 });
+  });
+
   it('quietMs alone is a wait of its own; absent has nothing to invert there', () => {
     expect(spec({ quietMs: 500 })).toMatchObject({ selector: null, text: null, quietMs: 500 });
     expect(() => spec({ quietMs: 500, absent: true })).toThrowError(/absent needs/);

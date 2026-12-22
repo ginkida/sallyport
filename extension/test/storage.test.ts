@@ -476,6 +476,16 @@ describe('audit log storage layout', () => {
     expect((await getAudit()).map((e) => e.ts)).toEqual([1, 2, 4]);
   });
 
+  it('stays cleared when an OLDER build cleared it: rows without a head are not a log', async () => {
+    const { store } = installChromeMock();
+    await appendAudit(mkEntry(1));
+    await appendAudit(mkEntry(2));
+    store.delete(HEAD); // all that 0.27.0's clearAudit removes
+    expect(await getAudit()).toEqual([]);
+    await appendAudit(mkEntry(3));
+    expect((await getAudit()).map((e) => e.ts)).toEqual([mkEntry(3).ts]);
+  });
+
   it('folds in rows an older build wrote as an array after a downgrade', async () => {
     const { store } = installChromeMock();
     await appendAudit(mkEntry(1));

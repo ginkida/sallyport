@@ -208,7 +208,8 @@ TOOLS: list[Tool] = [
             "'rendered' on an SPA) and observe:{snapshot:'compact'} for its elements: the tab's "
             "earlier @eN are dead. The result's url is where the tab really landed; "
             "redirectedFrom appears when that is not what you asked for (login, consent wall, "
-            "shortener). stillLoading=true: waitFor held before the page finished loading; go on. "
+            "shortener). stillLoading=true: waitFor held before the page finished loading; go on "
+            "(if a click then does nothing, the app was not ready: settle, retry). "
             "loaded=false: a new tab's page is slow; keep using this tabId (retry on no_url), do "
             "not navigate again. openTabs: how many tabs you hold; close some. Call close_tab "
             "when done with a tab. In broker mode your least recently used tabs are closed past a "
@@ -220,7 +221,13 @@ TOOLS: list[Tool] = [
             "properties": {
                 "url": {"type": "string"},
                 "newTab": {"type": "boolean", "default": False},
-                "tabId": _TAB_ID_SCHEMA,
+                "tabId": {
+                    "type": "integer",
+                    "description": (
+                        "Tab to reuse (broker mode: one of yours). Omit: a new tab in broker "
+                        "mode, the active tab in standalone"
+                    ),
+                },
                 "waitFor": _WAIT_FOR_SCHEMA,
                 "observe": _OBSERVE_SCHEMA,
             },
@@ -304,8 +311,9 @@ TOOLS: list[Tool] = [
             "Snapshot the page as an accessibility tree in which interactive elements carry refs "
             "(@e1, @e2) that other tools accept instead of a CSS selector. compact=true returns "
             "only a flat `elements` list {ref, role, name, value?, type?}: much smaller, use it "
-            "to find something to click. selector limits it to one subtree. For elements you can "
-            "name `find` is cheaper; for content, read_text. Each snapshot kills the tab's "
+            "to find something to click. selector limits it to one subtree (a DOM walk: no field "
+            "values). For elements you can name `find` is cheaper; for content, read_text. Each "
+            "snapshot kills the tab's "
             "earlier @eN. truncated=true: caps hit (2000 nodes, 400 elements), so what you want "
             "may be missing; narrow with selector, compact or find. type='password' marks a "
             "password field (reported in DOM-sourced snapshots). Iframe content is NOT included: "
@@ -376,8 +384,8 @@ TOOLS: list[Tool] = [
             "not tell, NOT gone; ask again or re-snapshot. Found: {exists:true, visible, tag, "
             "text, box?, inViewport?, ...}, box in the CSS px mouse_click takes, text cut at "
             "maxChars (truncated). It judges the FIRST match; for a repeated selector such as "
-            ".spinner use wait_for, which weighs all. It never reads a field's value: use "
-            "snapshot for that."
+            ".spinner use wait_for, which weighs all. It never reads a field's value: a "
+            "full-page snapshot with source=a11y shows it."
         ),
         inputSchema={
             "type": "object",
@@ -577,8 +585,9 @@ TOOLS: list[Tool] = [
             "Password fields are refused unless allowPassword=true. method 'value' (default) sets "
             "the value and falls back to typing if the page reverts it (fallbackFrom='value'); "
             "use 'insertText' when an editor ignores or concatenates text (Telegram, Slack, "
-            "draft.js). Typed text is read back as applied (absent if not checked), with len = "
-            "the field's length: 'yes' it is there; 'no' the field is EMPTY, try another way; "
+            "draft.js). Result mode 'value': set and verified. Typed text adds applied (absent = "
+            "not verified) and len, the field's length: 'yes' it is there; 'no' the field is "
+            "EMPTY, try another way; "
             "'unclear' the content differs from your text: len shorter than sent means characters "
             "were dropped (failed), otherwise an input mask probably reformatted it, so check "
             "before retyping. focus_moved: the page moved focus meanwhile, check before retrying. "
@@ -847,9 +856,9 @@ TOOLS: list[Tool] = [
             "be hidden. Transparent or visibility:hidden counts as visible: for a fade wait on a "
             "state class (.modal.show). Returns {found, elapsedMs, reason?, matchedText?}; "
             "found=false is not an error. reason: timeout, or quiet = no DOM change for quietMs, "
-            "so waiting longer will hardly help. budgetLimited=true: cut short by the call's ~50 "
-            "s total. Fails with bad_args on malformed CSS and domain_not_allowed if the page "
-            "leaves the allowlist meanwhile."
+            "so waiting longer will hardly help (never while the tab is loading). "
+            "budgetLimited=true: cut short by the call's ~50 s total. Fails with bad_args on "
+            "malformed CSS and domain_not_allowed if the page leaves the allowlist meanwhile."
         ),
         inputSchema={
             "type": "object",

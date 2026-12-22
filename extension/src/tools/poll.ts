@@ -194,7 +194,10 @@ export function parseWaitSpec(o: Record<string, unknown>, tool: string, missing:
   const absent = o.absent === true;
   let timeoutMs = parseTimeoutMs(o.timeoutMs, tool);
   if (selector === null && text === null) {
-    if (quietMs === undefined) throw new BridgeError('bad_args', missing);
+    // A condition that was given but is empty is not "no condition": with
+    // quietMs it would report success for something that was never checked.
+    const given = [o.selector, o.text].some((v) => v !== undefined && v !== null);
+    if (quietMs === undefined || given) throw new BridgeError('bad_args', missing);
     if (absent) {
       throw new BridgeError(
         'bad_args',
@@ -686,7 +689,7 @@ const UNCOMMITTED_POLL_MS = 100;
  *    itself and committed in between);
  *  - the loader id is known and is not `leaving` — and is the SAME after the
  *    reading as before it, so the document that was checked is the one read;
- *  - the document is parsed (`readyState` past 'loading').
+ *  - the document has fired DOMContentLoaded (`documentReady`).
  *
  * Every tick re-gates the url first (#3). A page off the allowlist is not read
  * and does not end the watch: the address a redirect chain passes through says
@@ -722,30 +725,30 @@ export function watchNewDocument(
       if (ch.closed) return null;
       delay = UNCOMMITTED_POLL_MS;
       const tab = await getTabOrGone(tabId);
-      if (!tab.url || tab.url === 'about:blank' || tab.pendingUrl) continue;
-      try {
-        await ensureAllowed(tab.url);
-      } catch (e) {
-        if (e instanceof BridgeError && e.code === 'domain_not_allowed') continue;
-        throw e;
-      }
-      if (ch.closed) return null;
+      if (!settledOnPage(tab)) continue;
       const readAt = Date.now();
       const before = await mainFrameLoaderId(tabId, startedAt);
       if (before === null || before === leaving) continue;
+      // Gated on a url read AFTER the loader id: it then belongs to that
+      // document or a later one, and the loader check behind the reading rules
+      // the later one out. The other way round, a redirect committing between
+      // the two was read under the previous page's approval.
+      if (!(await stillReadable(tabId)) || ch.closed) continue;
       if (before !== current) {
         current = before;
         since = readAt;
         tick = 0;
       }
-      const reading = (await documentParsed(ch)) ? await readCondition(ch, spec) : null;
+      const reading = (await documentReady(ch)) ? await readCondition(ch, spec) : null;
       // On a page still loading, never take more of the main thread than is
       // left to it: these reads force layout.
       const spent = Date.now() - readAt;
       delay = Math.max(nextPollDelay(tick++, false, spent), spent);
       if (reading?.holds !== true || ch.closed) continue;
       if ((await mainFrameLoaderId(tabId, startedAt)) !== before) continue;
-      const { status } = await getTabOrGone(tabId);
+      // A page already on its way elsewhere is not where the navigation ends.
+      const now = await stillReadable(tabId);
+      if (!now) continue;
       const { matchedText } = reading;
       return {
         wait: {
@@ -753,7 +756,7 @@ export function watchNewDocument(
           elapsedMs: Date.now() - since,
           ...(matchedText === undefined ? {} : { matchedText }),
         },
-        stillLoading: status !== 'complete',
+        stillLoading: now.status !== 'complete',
       };
     }
   };
@@ -778,17 +781,42 @@ export function watchNewDocument(
   };
 }
 
-/** Is the document's HTML parsed? A page may shadow `readyState`; it can only
- * hurry or delay a look at itself. */
-async function documentParsed(ch: Channel): Promise<boolean> {
+/** Has the tab committed to a page, with no other navigation under way? */
+function settledOnPage(tab: chrome.tabs.Tab): boolean {
+  return !!tab.url && tab.url !== 'about:blank' && !tab.pendingUrl;
+}
+
+/** The tab as it is now, or null unless it sits on a page we may read (#3). */
+async function stillReadable(tabId: number): Promise<chrome.tabs.Tab | null> {
+  const tab = await getTabOrGone(tabId);
+  if (!settledOnPage(tab)) return null;
+  try {
+    await ensureAllowed(tab.url);
+  } catch (e) {
+    if (e instanceof BridgeError && e.code === 'domain_not_allowed') return null;
+    throw e;
+  }
+  return tab;
+}
+
+/** Fixed literal. DOMContentLoaded, not `readyState: 'interactive'`: that one
+ * comes BEFORE the deferred and module scripts run, i.e. before a server-
+ * rendered page has its handlers, and a click on such a button is a silent
+ * no-op reported as success. */
+export const DOCUMENT_READY_PROBE =
+  "(() => { const n = performance.getEntriesByType('navigation')[0];" +
+  " return n ? n.domContentLoadedEventEnd > 0 : document.readyState === 'complete'; })()";
+
+/** Is the document parsed and its deferred scripts run? A page may shadow what
+ * the probe reads; it can only hurry or delay a look at itself. */
+async function documentReady(ch: Channel): Promise<boolean> {
   try {
     const r = await send<{ result?: { value?: unknown }; exceptionDetails?: unknown }>(
       ch,
       'Runtime.evaluate',
-      { expression: 'document.readyState', objectGroup: ch.group, returnByValue: true },
+      { expression: DOCUMENT_READY_PROBE, objectGroup: ch.group, returnByValue: true },
     );
-    const state = r.exceptionDetails ? undefined : r.result?.value;
-    return state === 'interactive' || state === 'complete';
+    return !r.exceptionDetails && r.result?.value === true;
   } catch (e) {
     if (looksLikeLostContextError(e)) return false;
     throw e;

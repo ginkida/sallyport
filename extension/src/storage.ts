@@ -367,6 +367,9 @@ async function appendAuditOnce(entry: AuditEntry): Promise<void> {
 /** The log, oldest first. */
 export async function getAudit(): Promise<AuditEntry[]> {
   const out = await chrome.storage.local.get(auditKeys());
+  // No head at all is a CLEARED log. Rows without one are what an older build's
+  // clear leaves behind (it knows only the head's key), and must stay cleared.
+  if (out[K.audit] === undefined) return [];
   const slots: AuditSlot[] = [];
   for (let i = 0; i < AUDIT_LIMIT; i++) {
     const slot = out[auditSlotKey(i)] as AuditSlot | null | undefined;

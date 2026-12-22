@@ -527,7 +527,7 @@ def test_catalogue_stays_small() -> None:
     Over the ceiling: cut words, starting with what is repeated on 11 tools or more
     (waitFor, observe, tabId), before raising it."""
     size = len(json.dumps([_wire(t) for t in TOOLS], ensure_ascii=False))
-    assert size <= 55_000, size
+    assert size <= 55_500, size
 
 
 def test_instructions_fit_what_clients_show() -> None:

@@ -9,6 +9,7 @@ import { setAllowlist } from '../src/storage.js';
 import { resetAttachedTabs } from '../src/tools/cdp.js';
 import {
   canMatchWhileLoading,
+  DOCUMENT_READY_PROBE,
   SELECTOR_VISIBILITY_FN,
   VISIBLE_TEXT_FN,
 } from '../src/tools/poll.js';
@@ -37,6 +38,7 @@ type Sim = {
   cdp: Array<{ method: string; params?: Record<string, unknown>; at: number }>;
   onIssue: () => void;
   onRead?: () => void;
+  onLoaderRead?: () => void;
   updated: Set<(id: number, info: { status?: string }, tab: unknown) => void>;
   removed: Set<(id: number) => void>;
   created: number;
@@ -134,6 +136,7 @@ function install(): void {
 
 function answer(method: string, params?: Record<string, unknown>): unknown {
   if (method === 'Page.getFrameTree') {
+    sim.onLoaderRead?.();
     return { frameTree: { frame: sim.loaderUnknown ? {} : { loaderId: sim.doc.loaderId } } };
   }
   if (method === 'DOMDebugger.getEventListeners') return { listeners: [{ type: 'beforeunload' }] };
@@ -151,8 +154,8 @@ function answer(method: string, params?: Record<string, unknown>): unknown {
     return { nodes: [{ ...root, childIds: kids.map((k) => k.nodeId) }, ...kids] };
   }
   if (method === 'Runtime.evaluate') {
-    if (params?.expression === 'document.readyState') {
-      return { result: { value: sim.doc.readyState } };
+    if (params?.expression === DOCUMENT_READY_PROBE) {
+      return { result: { value: sim.doc.readyState !== 'loading' } };
     }
     return { result: { objectId: String(params?.expression) } };
   }
@@ -307,6 +310,63 @@ describe('navigate — a present condition ends the load wait', () => {
     expect(ms).toBeGreaterThanOrEqual(3000);
   });
 
+  it('never reads a page off the allowlist that commits just before the loader id is read', async () => {
+    const EVIL = 'https://evil.example/x';
+    sim.onIssue = () => {
+      at(100, () => {
+        commit();
+        parsed('READY');
+        // The redirect lands exactly while the watcher asks which document this is.
+        sim.onLoaderRead = () => {
+          sim.onLoaderRead = undefined;
+          commit({ url: EVIL, loaderId: 'LE' });
+          parsed('READY');
+        };
+      });
+      at(3000, complete);
+    };
+    const { data } = await go({ text: 'READY' }, { observe: { text: true } });
+    expect(sim.reads).not.toContain(EVIL);
+    expect(data.stillLoading).toBeUndefined();
+    expect(data.wait).toMatchObject({ found: false, reason: 'domain_not_allowed' });
+    expect(data.observed).toMatchObject({ skipped: 'domain_not_allowed' });
+  });
+
+  it('is not satisfied by a page already on its way elsewhere', async () => {
+    let left = false;
+    sim.onIssue = () => {
+      at(100, () => {
+        commit({ url: 'https://shop.example/interstitial' });
+        parsed('READY');
+      });
+      at(2000, () => {
+        commit({ loaderId: 'L3' });
+        parsed('READY');
+      });
+      at(9000, complete);
+    };
+    sim.onRead = () => {
+      if (left) return;
+      left = true;
+      sim.pendingUrl = NEXT;
+    };
+    const { data, ms } = await go({ text: 'READY' });
+    expect(ms).toBeGreaterThanOrEqual(2000);
+    expect(data.url).toBe(NEXT);
+  });
+
+  it('is ready at DOMContentLoaded, not at interactive, when deferred scripts still have to run', () => {
+    const ready = (readyState: string, end?: number): unknown =>
+      new Function('document', 'performance', `return ${DOCUMENT_READY_PROBE}`)(
+        { readyState },
+        { getEntriesByType: () => (end === undefined ? [] : [{ domContentLoadedEventEnd: end }]) },
+      );
+    expect(ready('interactive', 0)).toBe(false);
+    expect(ready('interactive', 120.5)).toBe(true);
+    expect(ready('interactive')).toBe(false);
+    expect(ready('complete')).toBe(true);
+  });
+
   it('waits for the HTML to be parsed: text above a blocking script is not enough', async () => {
     sim.onIssue = () => {
       at(100, () => commit({ text: 'READY' })); // readyState 'loading'
@@ -341,7 +401,7 @@ describe('navigate — a present condition ends the load wait', () => {
     expect(data.stillLoading).toBeUndefined();
     expect(data.wait).toMatchObject({ found: true });
     // …and a page that loaded at once was never probed by the watcher.
-    expect(sim.cdp.some((c) => c.params?.expression === 'document.readyState')).toBe(false);
+    expect(sim.cdp.some((c) => c.params?.expression === DOCUMENT_READY_PROBE)).toBe(false);
   });
 
   it('keeps the document check bounded on a page heavy to read', async () => {
