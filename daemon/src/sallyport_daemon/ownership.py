@@ -307,7 +307,7 @@ def strip_opened_tab_epochs(result: Any) -> Any:
     if not isinstance(opened, list):
         return result
     cleaned = [
-        {k: v for k, v in entry.items() if k != "epoch"} if isinstance(entry, dict) else entry
+        {k: v for k, v in entry.items() if k == "tabId"} if isinstance(entry, dict) else entry
         for entry in opened
     ]
     return {**result, "openedTabs": cleaned}

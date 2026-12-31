@@ -30,7 +30,7 @@ import {
   createDisconnectRelease,
   type DisconnectRelease,
 } from './disconnect-release.js';
-import { releaseStrandedTabs } from './tools/release.js';
+import { releaseLateTabs, releaseStrandedTabs } from './tools/release.js';
 import { installCaptureSettingsListener } from './tools/capture-settings.js';
 import { setDialogCaptureAllowed } from './tools/dialog-capture.js';
 
@@ -171,6 +171,7 @@ const bridge = new BridgeConnection({
     // order with the ack, so the tabs it considers are exactly those that
     // existed before this daemon could create any.
     void releaseStrandedTabs(boot);
+    releaseLateTabs();
   },
   runTool: async (name, args): Promise<ToolHandlerResult> => {
     try {
@@ -238,7 +239,9 @@ chrome.windows.onRemoved.addListener((windowId) => void forgetAgentWindow(window
 chrome.tabs.onCreated.addListener((tab) => {
   if (tab.id === undefined) return;
   const url = tab.pendingUrl || tab.url;
-  if (adoptOpenedTab(tab.id, tab.openerTabId, url)) void persistEpochs();
+  if (!adoptOpenedTab(tab.id, tab.openerTabId, url)) return;
+  void persistEpochs();
+  releaseLateTabs();
 });
 
 // "The human looked at this one" — the reaper's stop sign and what keeps an

@@ -5,7 +5,7 @@
  * by name for every MCP client in `bridge.INTERNAL_TOOLS` — the catalogue alone
  * is not a gate, since the SDK forwards unlisted names through. The broker calls
  * it when an MCP client disconnects, passing the tabs that client owned together
- * with the ownership epoch it recorded for each.
+ * with the ownership epoch it recorded for each and the connection's group.
  *
  * BY DEFAULT the tabs are CLOSED — an agent cleans up after itself. Nobody can
  * name a disconnected session's tabs again (they are owner-scoped), so left
@@ -27,10 +27,22 @@
  */
 
 import { getSettings } from '../storage.js';
+import { CALL_BUDGET_MS } from './budget.js';
 import { detach } from './cdp.js';
-import { agentTabInfo, agentTabRecord, dropEpoch, getEpoch, markOrphanedTab } from './ownership.js';
-import { persistEpochs } from './ownership-store.js';
+import { BridgeError } from './errors.js';
+import {
+  agentTabInfo,
+  agentTabRecord,
+  dropEpoch,
+  endedGroupKeeps,
+  endGroup,
+  getEpoch,
+  markOrphanedTab,
+  tabIsOrphaned,
+} from './ownership.js';
+import { requireEpochsSaved } from './ownership-store.js';
 import { closeAgentTab, inFrontOfHuman, pageTargets, type PageTargets } from './quiet-leave.js';
+import { onTab } from './tab-chain.js';
 import type { Tool } from './types.js';
 
 /** What to do with a disconnected session's tab.
@@ -64,7 +76,7 @@ export function parseReleaseEntries(raw: unknown): ReleaseEntry[] {
 
 /** May we DESTROY this tab?
  *
- * Only when the epoch the daemon recorded matches the one we minted. `getEpoch`
+ * Only when the epoch supplied or snapshotted matches the one we minted. `getEpoch`
  * alone answers "is this SOME agent tab", not "is this THE tab that session
  * created" — and those differ exactly where it matters: Chrome recycles tab ids,
  * the daemon's registry can outlive a browser restart, and our epoch map cannot
@@ -92,12 +104,18 @@ async function releaseOne(
   entry: ReleaseEntry,
   keep: boolean,
   targets?: PageTargets,
-): Promise<{ released: boolean; closed: boolean; dropped: boolean }> {
+): Promise<{ released: boolean; closed: boolean }> {
+  // Pause may have come while this waited. The connection is gone then, so the
+  // daemon asks again, and `releaseLateTabs` looks again on its next ack.
+  if ((await getSettings()).paused) throw new BridgeError('paused', 'Sallyport is paused');
   const { tabId } = entry;
   const minted = getEpoch(tabId);
-  const skipped = { released: false, closed: false, dropped: false };
+  const skipped = { released: false, closed: false };
   if (!mayClose(entry, minted)) return skipped;
-  const changed = () => getEpoch(tabId) !== minted;
+  // Handed back meanwhile counts as well (a repeat of this release, after the
+  // person changed the setting): what is theirs by then is never closed.
+  const changed = () => getEpoch(tabId) !== minted || tabIsOrphaned(tabId);
+  if (changed()) return skipped;
   // "Human" is the recorded mark OR the tab being in front of a person right
   // now (active tab of the focused window): someone can read or type in a tab
   // without producing the events the mark is built from, and the mark itself
@@ -118,7 +136,9 @@ async function releaseOne(
     // the plain removal: that is the one path with no such re-check.
     try {
       if ((await closeAgentTab(tabId, { quietOnly: true, targets, unless: changed })) === 'quiet') {
-        return { released: true, closed: true, dropped: !changed() && dropEpoch(tabId) };
+        const mine = getEpoch(tabId) === minted;
+        if (mine) dropEpoch(tabId);
+        return { released: true, closed: true };
       }
     } catch {
       // already gone — the hand-back below is a no-op on it
@@ -147,8 +167,34 @@ async function releaseOne(
   // reaper should take when a later session needs room (`planEviction`). Not a
   // close — the human may still want it, and if they so much as look at it the
   // reaper stops considering it for good.
-  const dropped = !changed() && markOrphanedTab(tabId);
-  return { released: true, closed: false, dropped };
+  if (!changed()) markOrphanedTab(tabId);
+  return { released: true, closed: false };
+}
+
+/** How long a release waits for its turn on a tab: no call acts past its budget,
+ * so after this one still holding the tab is stuck and will do nothing more.
+ * Within the 60 s the daemon waits for an answer. */
+export const RELEASE_WAIT_MS = CALL_BUDGET_MS + 1_000;
+
+/** In the tab's own queue: a call of the ended session may still be running on
+ * it, and would attach to a tab handed back under it and go on driving it. A
+ * repeat of the release waits there for the first one, too. */
+async function releaseInTurn(
+  entry: ReleaseEntry,
+  keep: boolean,
+  targets?: PageTargets,
+): ReturnType<typeof releaseOne> {
+  let started: ReturnType<typeof releaseOne> | undefined;
+  const go = () => (started ??= releaseOne(entry, keep, targets));
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const waited = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, RELEASE_WAIT_MS);
+  });
+  try {
+    return await Promise.race([onTab(entry.tabId, go), waited.then(go)]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 async function releaseEntries(
@@ -158,28 +204,60 @@ async function releaseEntries(
   const keep = forceKeep || (await getSettings()).keepAgentTabsOnDisconnect;
   let released = 0;
   let closed = 0;
-  let changed = false;
   // One target lookup for the whole release, not one per tab.
   const targets = keep ? undefined : await pageTargets();
 
-  for (let i = 0; i < entries.length; i += RELEASE_CONCURRENCY) {
-    const batch = entries.slice(i, i + RELEASE_CONCURRENCY);
-    const outcomes = await Promise.all(batch.map((entry) => releaseOne(entry, keep, targets)));
-    for (const outcome of outcomes) {
+  // Workers, not batches: a tab waiting for its turn holds up no other.
+  const queue = [...entries];
+  const work = async (): Promise<void> => {
+    for (let entry = queue.shift(); entry; entry = queue.shift()) {
+      const outcome = await releaseInTurn(entry, keep, targets);
       if (outcome.released) released++;
       if (outcome.closed) closed++;
-      if (outcome.dropped) changed = true;
     }
-  }
+  };
+  await Promise.all(Array.from({ length: RELEASE_CONCURRENCY }, work));
 
-  if (changed) await persistEpochs();
+  await requireEpochsSaved();
   return { released, closed };
 }
 
+/** Release what sessions that have ended still got hold of: the tab a `navigate`
+ * was opening when its session disconnected, a page one of its tabs opened
+ * meanwhile. Called where such a tab can appear, and on every ack for what a
+ * pause left over. Never throws. */
+export function releaseLateTabs(): void {
+  for (const keep of [true, false]) {
+    const late = agentTabInfo().filter(
+      (t) => !t.orphaned && t.group !== undefined && endedGroupKeeps(t.group) === keep,
+    );
+    if (late.length > 0) void releaseEntries(late, keep).catch(() => undefined);
+  }
+}
+
 export const releaseTabs: Tool = async (args) => {
+  let entries = parseReleaseEntries(args.tabs);
+  let keep = args.keep === true;
+  if (typeof args.group === 'string' && args.group) {
+    endGroup(args.group, keep);
+    keep = endedGroupKeeps(args.group) === true;
+    // A popup may open after the last reply, or its report may die with the
+    // worker. Snapshot the union NOW, before even the settings read. Each tab
+    // enters once and releaseOne still checks its epoch across every await.
+    // A lost reply must never turn a previous hand-back into a close.
+    const named = new Map(entries.map((e) => [e.tabId, e.epoch]));
+    entries = agentTabInfo()
+      .filter((t) => !t.orphaned && (t.group === args.group || named.get(t.tabId) === t.epoch))
+      .map(({ tabId, epoch }) => ({ tabId, epoch }));
+  }
+  if (!keep && typeof args.group === 'string' && args.group) {
+    // What the person wants NOW holds for tabs that turn up later as well.
+    keep = (await getSettings()).keepAgentTabsOnDisconnect;
+    endGroup(args.group, keep);
+  }
   // `keep`: the disconnecting client asked for its tabs to be left open (the
   // one-shot `exec` client). It can only make this release MORE conservative.
-  return { data: await releaseEntries(parseReleaseEntries(args.tabs), args.keep === true) };
+  return { data: await releaseEntries(entries, keep) };
 };
 
 const BOOT_KEY = 'sallyport_daemon_boot';

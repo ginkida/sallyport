@@ -37,6 +37,8 @@ let diagnostics = '';
 let fixtureRequests = 0;
 /** Clicks that reached /counter's button. */
 let frameClicks = 0;
+/** Requests for /never, which get no answer. */
+let heldRequests = 0;
 const server = createServer((req, res) => {
   fixtureRequests++;
   if (req.url?.startsWith('/data')) {
@@ -142,6 +144,24 @@ const server = createServer((req, res) => {
           '<script>document.addEventListener("keydown", () => { document.title = "typed"; });</script>',
       );
     }, 1500);
+  } else if (req.url?.startsWith('/never')) {
+    heldRequests++; // and no answer
+  } else if (req.url?.startsWith('/popper')) {
+    res.writeHead(200, { 'Content-Type': 'text/html' });
+    res.end(
+      '<!doctype html><button id="pop" style="position:fixed;inset:0;width:100%;height:100%"' +
+        ' onclick="setTimeout(() => window.open(\'/counter\'), 1500)">pop</button>',
+    );
+  } else if (req.url?.startsWith('/wideframed')) {
+    // Wider than a phone, so a mobile viewport shows it zoomed out.
+    const port = server.address().port;
+    res.writeHead(200, { 'Content-Type': 'text/html' });
+    res.end(
+      '<!doctype html><title>Wide</title><meta name="viewport" content="width=device-width">' +
+        '<body style="margin:0;width:1400px;height:3000px">' +
+        '<iframe style="position:absolute;left:100px;top:100px;width:300px;height:200px;border:0"' +
+        ` src="http://localhost:${port}/counter"></iframe>`,
+    );
   } else if (req.url?.startsWith('/framed')) {
     // Scrolled, with the frame of another site (another process) away from the
     // origin: the hit test works in document coordinates, input does not.
@@ -1422,17 +1442,35 @@ try {
     value(await callTool('mouse_click', { x: 50, y: 50, tabId })); // beside it
     await new Promise((r) => setTimeout(r, 300));
     assert.equal(frameClicks, 0, 'a click reached a frame off the allowlist');
+    // The same where the page is shown at another scale and pixel ratio.
+    value(await callTool('navigate', { url: fixtureUrl + '/wideframed', tabId }));
+    value(await callTool('set_viewport', { preset: 'mobile', tabId }));
+    await new Promise((r) => setTimeout(r, 800));
+    const zoomedOut = await callTool('mouse_click', { x: 150, y: 130, tabId });
+    assert.equal(zoomedOut.isError, true, JSON.stringify(zoomedOut));
+    assert.match(zoomedOut.content[0].text, /domain_not_allowed.*localhost/s);
+    assert.equal(frameClicks, 0, 'a click reached a frame off the allowlist on a mobile page');
     await popupEval(
       `chrome.storage.local.set({sallyport_allowlist:[` +
         `{pattern:${JSON.stringify(fixtureUrl + '/*')},allowEvaluate:false,addedAt:Date.now()},` +
         `{pattern:${JSON.stringify(bUrl + '/*')},allowEvaluate:false,addedAt:Date.now()}]})`,
     );
+    value(await callTool('mouse_click', { x: 150, y: 130, tabId }));
+    await until(() => frameClicks === 1, 'the click in an allowlisted frame of a mobile page');
+    value(await callTool('set_viewport', { reset: true, tabId }));
+    frameClicks = 0;
+    const clicksNamed = async () =>
+      (await auditRows()).filter(
+        (row) => row.tool === 'mouse_click' && row.ok && row.url === bUrl + '/counter',
+      ).length;
+    const namedBefore = await clicksNamed();
+    value(await callTool('navigate', { url: fixtureUrl + '/framed', tabId }));
+    await new Promise((r) => setTimeout(r, 800));
     value(await callTool('mouse_click', { x: 200, y: 200, tabId }));
     await until(() => frameClicks === 1, 'the click in an allowlisted frame');
-    assert.ok(
-      (await auditRows()).some(
-        (row) => row.tool === 'mouse_click' && row.ok && row.url === bUrl + '/counter',
-      ),
+    assert.equal(
+      await clicksNamed(),
+      namedBefore + 1,
       'the audit row names the page, not the frame that was clicked',
     );
     // Focus is in that frame now, where the password gate cannot look.
@@ -1644,6 +1682,65 @@ try {
       'PASS: broker session end closes agent tabs, hands human tabs back, and honors keep-on-disconnect',
     );
     await patchSettings({ keepAgentTabsOnDisconnect: false });
+
+    // Tabs the daemon never heard of. A page opened after the last reply:
+    await openBrokerClient('session-late-popup');
+    const agentTabs = () => workerEval('frugalityTest.agentTabInfo()');
+    const [opener] = await openAgentTabs(1);
+    value(await callTool('navigate', { url: fixtureUrl + '/popper', tabId: opener }));
+    const clicked = value(await callTool('mouse_click', { x: 50, y: 50, tabId: opener }));
+    assert.equal(clicked.openedTabs, undefined, 'the page must open its tab after the reply');
+    const openerGroup = (await agentTabs()).find((t) => t.tabId === opener).group;
+    const popup = await until(
+      async () => (await agentTabs()).find((t) => t.group === openerGroup && t.tabId !== opener),
+      'the late page of the opener adopted',
+    );
+    // Chrome shows such a page at once, and headless Chrome focuses its window
+    // for it. In front of a person it is handed back, otherwise closed.
+    const inFront = await workerEval(`(async () => {
+      const tab = await chrome.tabs.get(${popup.tabId});
+      const win = await chrome.windows.get(tab.windowId);
+      const human = frugalityTest.agentTabInfo().find(t => t.tabId === ${popup.tabId}).human;
+      return {human, front: tab.active && win.focused};
+    })()`);
+    console.log(`  late page: ${JSON.stringify(inFront)}`);
+    await mcp.close();
+    mcp = undefined;
+    await waitForRelease(
+      [opener, popup.tabId],
+      inFront.human || inFront.front ? [popup.tabId] : [],
+    );
+    // One that a call was still opening:
+    await openBrokerClient('session-mid-create');
+    const known = new Set((await agentTabs()).map((t) => t.tabId));
+    void callTool('navigate', { url: fixtureUrl + '/never' }).catch(() => undefined);
+    await until(() => heldRequests > 0, 'the request of the new tab');
+    await mcp.close();
+    mcp = undefined;
+    // At the latest once that call gives up on the load (30 s).
+    await until(
+      async () =>
+        (await agentTabs()).every((t) => known.has(t.tabId)) &&
+        !(await workerEval(
+          `chrome.tabs.query({}).then(ts => ts.some(t => (t.pendingUrl || t.url || '').includes('/never')))`,
+        )),
+      'the tab of an unfinished navigate closed',
+      45000,
+    );
+    // And a session that ended while the extension was not connected:
+    await openBrokerClient('session-offline');
+    const offline = await openAgentTabs(2);
+    await popupMessage('PAUSE');
+    await until(async () => !value(await callTool('status')).connected, 'extension socket dropped');
+    await mcp.close();
+    mcp = undefined;
+    await new Promise((done) => setTimeout(done, 500));
+    await assertDriven(offline);
+    await popupMessage('RESUME');
+    await waitForRelease(offline, []);
+    console.log(
+      'PASS: a late page, a tab still being opened and an offline disconnect leave no tabs behind',
+    );
 
     await openBrokerClient('idle-nap');
     const [napTab, coverTab] = await openAgentTabs(2);

@@ -31,6 +31,8 @@ let onCommit: Array<() => void>;
 let reached: Array<{ page: string; what: string }>;
 /** Runs just before a command is answered — the race window of a test. */
 let before: (method: string, params: Record<string, unknown>) => void;
+/** A command to answer late: what the page does with it waits as well. */
+let slow: (method: string, params: Record<string, unknown>) => Promise<void> | undefined | void;
 
 function navigate(to: string, afterMs: number): void {
   pendingUrl = to;
@@ -92,6 +94,7 @@ function answer(method: string, params: Record<string, unknown>): unknown {
       try {
         const value: unknown = runInNewContext(String(params.expression), {
           location: { origin, pathname },
+          Date,
           run,
           fetch: run,
           performance: { getEntriesByType: () => [] },
@@ -132,6 +135,7 @@ beforeEach(async () => {
   pendingUrl = undefined;
   loader = 1;
   onCommit = [];
+  slow = () => undefined;
   reached = [];
   before = () => undefined;
   const local = new Map<string, unknown>();
@@ -171,6 +175,7 @@ beforeEach(async () => {
         if (pendingUrl !== undefined && !NOT_HELD.test(method)) {
           await new Promise<void>((go) => onCommit.push(go));
         }
+        await slow(method, params);
         before(method, params);
         return answer(method, params);
       },
@@ -486,7 +491,104 @@ describe('evaluate', () => {
   });
 });
 
+/** They read what the extension has buffered, but attach to the tab first. */
+const BUFFERED: Array<[string, Record<string, unknown>]> = [
+  ['console_tail', {}],
+  ['network_tail', {}],
+  ['handle_dialog', {}],
+];
+
+describe('a tool that reads what was captured', () => {
+  it.each(BUFFERED)('%s %j names the page the tab arrived at', async (name, args) => {
+    navigate(C, 30);
+    await call(name, args);
+    const { getAudit } = await import('../src/storage.js');
+    expect((await getAudit()).at(-1)).toMatchObject({ tool: name, url: C, ok: true });
+  });
+
+  it.each(BUFFERED)(
+    '%s %j is refused there if that page is off the allowlist',
+    async (name, args) => {
+      navigate(B, 30);
+      await expect(call(name, args)).rejects.toMatchObject({ code: 'domain_not_allowed' });
+    },
+  );
+});
+
 describe('a navigation that never answers', () => {
+  // Not wait_for: it has a time limit of its own, and reports that.
+  const HELD = [...TOOLS, ...BUFFERED].filter(([name]) => name !== 'wait_for');
+  it.each(HELD)('%s %j gives the tab back in time', async (name, args) => {
+    // One command sent into it is held for as long as it lasts, and holds every
+    // later call on the tab with it.
+    vi.useFakeTimers();
+    try {
+      pendingUrl = B;
+      const refused = expect(call(name, args)).rejects.toMatchObject({ code: 'page_navigating' });
+      await vi.advanceTimersByTimeAsync(11_000);
+      await refused;
+      expect(onCommit).toEqual([]);
+      expect(reached).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(
+    BUFFERED.concat([
+      ['screenshot', {}],
+      ['print_to_pdf', {}],
+    ]),
+  )('%s %j gives the tab back when it starts during the attach', async (name, args) => {
+    vi.useFakeTimers();
+    try {
+      Object.assign(chrome.debugger, { attach: async () => void (pendingUrl = B) });
+      const refused = expect(call(name, args)).rejects.toMatchObject({ code: 'page_navigating' });
+      await vi.advanceTimersByTimeAsync(20_000);
+      await refused;
+      expect(reached).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('is told apart from a page that is merely slow: that one is set up in full', async () => {
+    const { setSettings } = await import('../src/storage.js');
+    await setSettings({ handleDialogs: true });
+    vi.useFakeTimers();
+    try {
+      let first = true;
+      slow = (method) => {
+        if (!first || method !== 'Page.setWebLifecycleState') return undefined;
+        first = false;
+        return new Promise<void>((go) => setTimeout(go, 12_000));
+      };
+      const out = call('handle_dialog', { action: 'accept' });
+      await vi.advanceTimersByTimeAsync(13_000);
+      expect(await out).toMatchObject({ enabled: true, armed: { action: 'accept' } });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('leaves no setup behind that would undo a newer setting', async () => {
+    const { attach } = await import('../src/tools/cdp.js');
+    const sent: string[] = [];
+    before = (method) => void sent.push(method);
+    vi.useFakeTimers();
+    try {
+      pendingUrl = B;
+      const refused = expect(attach(TAB)).rejects.toMatchObject({ code: 'page_navigating' });
+      await vi.advanceTimersByTimeAsync(12_000);
+      await refused;
+      commit(C);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(sent).toEqual(['Page.setWebLifecycleState']); // sent before it gave up
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('is reported as such within the call, with nothing done', async () => {
     pendingUrl = B;
     const { ensureDocumentAllowed } = await import('../src/tools/gates.js');
@@ -499,6 +601,226 @@ describe('a navigation that never answers', () => {
 });
 
 describe('a call whose time is up', () => {
+  it.each([
+    ['close_tab', {}],
+    ['navigate', { url: C }],
+    ['reload', {}],
+    ['evaluate', { code: 'run()' }],
+  ])('%s %j does nothing once its turn on the tab comes too late', async (name, args) => {
+    vi.useFakeTimers();
+    try {
+      const { onTab } = await import('../src/tools/tab-chain.js');
+      let free = (): void => undefined;
+      const stuck = onTab(TAB, () => new Promise<void>((go) => (free = go)));
+      const acted = vi.fn(async () => undefined);
+      Object.assign(chrome.tabs, { remove: acted, update: acted, reload: acted });
+      const late = expect(call(name, args)).rejects.toMatchObject({ code: 'page_navigating' });
+      await vi.advanceTimersByTimeAsync(51_000);
+      free();
+      await stuck;
+      await late;
+      expect(acted).not.toHaveBeenCalled();
+      expect(reached).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    ['evaluate', { code: 'run()' }, 'evaluate_timeout'],
+    ['fetch_in_page', { url: '/api/pay', method: 'POST' }, 'fetch_timeout'],
+  ])('%s sends no code to a page that is not answering', async (name, args, code) => {
+    // It would run whenever the page got to it, long after the caller was told.
+    vi.useFakeTimers();
+    try {
+      let answers = (): void => undefined;
+      slow = (method) =>
+        method === 'Runtime.evaluate' ? new Promise<void>((go) => (answers = go)) : undefined;
+      const refused = expect(call(name, args)).rejects.toMatchObject({ code });
+      await vi.advanceTimersByTimeAsync(51_000);
+      await refused;
+      slow = () => undefined;
+      answers();
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(reached).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('leaves the code a name of its own for Date', async () => {
+    await call('evaluate', { code: 'const { Date } = { Date: "Tuesday" }; run(Date)' });
+    expect(reached).toEqual([{ page: A, what: 'code' }]);
+  });
+
+  /** Runs a call whose `method` is answered only after `ms`. */
+  async function slowly(
+    name: string,
+    args: Record<string, unknown>,
+    held: (method: string, params: Record<string, unknown>) => boolean,
+    ms = 61_000,
+  ): Promise<{ error?: { code?: string; message: string } }> {
+    vi.useFakeTimers();
+    try {
+      let once = true;
+      slow = (method, params) => {
+        if (!once || !held(method, params)) return undefined;
+        once = false;
+        return new Promise<void>((go) => setTimeout(go, ms));
+      };
+      const out = call(name, args).then(
+        () => ({}),
+        (error) => ({ error }),
+      );
+      await vi.advanceTimersByTimeAsync(ms + 15_000);
+      return await out;
+    } finally {
+      vi.useRealTimers();
+    }
+  }
+
+  it('presses no key behind a modifier that took too long, and lets go of the modifier', async () => {
+    const keys: string[] = [];
+    before = (method, params) => {
+      if (method === 'Input.dispatchKeyEvent') keys.push(`${params.type} ${params.key}`);
+    };
+    const { error } = await slowly(
+      'send_keys',
+      { keys: 'Shift+a' },
+      (method) => method === 'Input.dispatchKeyEvent',
+    );
+    expect(error).toMatchObject({ code: 'page_navigating' });
+    expect(keys.filter((k) => / a$/i.test(k))).toEqual([]);
+    expect(keys.at(-1)).toMatch(/^keyUp Shift$/);
+    // It may have been part of a password: the audit row must not name it.
+    const { getAudit } = await import('../src/storage.js');
+    const row = (await getAudit()).at(-1)!;
+    expect(row).toMatchObject({ tool: 'send_keys', ok: false });
+    expect(JSON.stringify(row)).not.toMatch(/Shift\+a/);
+  });
+
+  it('says how many clicks of a series were sent before it ran out', async () => {
+    const { error } = await slowly(
+      'mouse_click',
+      { x: 5, y: 5, clickCount: 3 },
+      (method, params) => method === 'Input.dispatchMouseEvent' && params.type === 'mouseReleased',
+    );
+    expect(error?.message).toMatch(/stopped at click 2 of 3: the 1 before it WERE sent/);
+    expect(reached.filter((r) => r.what === 'input')).toHaveLength(3);
+  });
+
+  it('prepares no dialog answer for a caller who has gone', async () => {
+    const { setSettings } = await import('../src/storage.js');
+    await setSettings({ handleDialogs: true } as never);
+    const real = chrome.storage.local.get.bind(chrome.storage.local) as (
+      keys: string | string[],
+    ) => Promise<Record<string, unknown>>;
+    vi.useFakeTimers();
+    try {
+      let settingsReads = 0;
+      Object.assign(chrome.storage.local, {
+        get: async (keys: string | string[]) => {
+          if (JSON.stringify(keys).includes('settings') && ++settingsReads > 1) {
+            await new Promise((go) => setTimeout(go, 61_000));
+          }
+          return real(keys);
+        },
+      });
+      const refused = expect(call('handle_dialog', { action: 'accept' })).rejects.toMatchObject({
+        code: 'page_navigating',
+      });
+      await vi.advanceTimersByTimeAsync(200_000);
+      await refused;
+      expect(settingsReads).toBeGreaterThan(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('closes nothing after a slow look at the targets', async () => {
+    const removed = vi.fn(async () => undefined);
+    Object.assign(chrome.tabs, { remove: removed });
+    const { closeTab } = await import('../src/tools/tabs.js');
+    vi.useFakeTimers();
+    try {
+      const startedAt = Date.now() - 49_900;
+      const { getAllowlist } = await import('../src/storage.js');
+      await getAllowlist();
+      const real = chrome.tabs.get.bind(chrome.tabs) as (id: number) => Promise<chrome.tabs.Tab>;
+      Object.assign(chrome.tabs, {
+        get: async (id: number) => {
+          await new Promise((go) => setTimeout(go, 200));
+          return real(id);
+        },
+      });
+      const refused = expect(closeTab({ tabId: TAB }, { startedAt })).rejects.toMatchObject({
+        code: 'page_navigating',
+      });
+      await vi.advanceTimersByTimeAsync(5_000);
+      await refused;
+      expect(removed).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not bring Chrome to the front for a caller who has gone', async () => {
+    const methods: string[] = [];
+    before = (method) => void methods.push(method);
+    const { screenshot } = await import('../src/tools/screenshot.js');
+    vi.useFakeTimers();
+    try {
+      const startedAt = Date.now() - 49_000;
+      slow = (method) =>
+        method === 'Emulation.setFocusEmulationEnabled'
+          ? new Promise<void>((go) => setTimeout(go, 2_000))
+          : undefined;
+      const refused = expect(
+        screenshot({ tabId: TAB, bringToFront: true }, { startedAt }),
+      ).rejects.toMatchObject({ code: 'page_navigating' });
+      await vi.advanceTimersByTimeAsync(10_000);
+      await refused;
+      expect(methods).not.toContain('Page.bringToFront');
+      expect(reached).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('leaves a tab alone that was dragged into the window of the human meanwhile', async () => {
+    const { mintEpoch } = await import('../src/tools/ownership.js');
+    mintEpoch(TAB);
+    const activated = vi.fn(async () => undefined);
+    let windowId = 100;
+    const real = chrome.tabs.get.bind(chrome.tabs) as (id: number) => Promise<chrome.tabs.Tab>;
+    Object.assign(chrome.tabs, {
+      get: async (id: number) => ({ ...(await real(id)), active: false, windowId }),
+      update: activated,
+    });
+    Object.assign(chrome.storage.session, {
+      get: async () => ({ sallyport_agent_windows: { s: 100 }, sallyport_agent_window: 100 }),
+    });
+    const { isAgentWindow } = await import('../src/tools/agent-window.js');
+    expect(await isAgentWindow(100)).toBe(true);
+    await call('screenshot');
+    expect(activated).toHaveBeenCalledTimes(1);
+    navigate(C, 30);
+    setTimeout(() => (windowId = 200), 10);
+    await call('screenshot');
+    expect(activated).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not stop the load under way when it may not get to start its own', async () => {
+    pendingUrl = C;
+    const { cancelPendingNavigation } = await import('../src/tools/quiet-leave.js');
+    const stopped = vi.fn();
+    slow = (method) => void (method === 'Page.stopLoading' && stopped());
+    await expect(cancelPendingNavigation(TAB, Date.now() - 48_000)).rejects.toMatchObject({
+      code: 'page_navigating',
+    });
+    expect(stopped).not.toHaveBeenCalled();
+  });
+
   it('does not act any more, however willing the page is by then', async () => {
     const { ensureDocumentAllowed } = await import('../src/tools/gates.js');
     await expect(ensureDocumentAllowed(TAB, Date.now() - 50_001)).rejects.toMatchObject({

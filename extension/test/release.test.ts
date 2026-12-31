@@ -1,20 +1,31 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { runTool } from '../src/tools.js';
 import {
   mayClose,
   parseReleaseEntries,
+  RELEASE_WAIT_MS,
   releaseAction,
+  releaseLateTabs,
   releaseStrandedTabs,
   releaseTabs,
 } from '../src/tools/release.js';
 import {
+  adoptOpenedTab,
   agentTabInfo,
   clearAllEpochs,
+  dropEpoch,
+  endAction,
   getEpoch,
   markHumanTab,
   mintEpoch,
+  setBrokerMode,
+  takeAdoptedTabs,
+  tabIsOrphaned,
 } from '../src/tools/ownership.js';
+import { loadEpochs, persistEpochs } from '../src/tools/ownership-store.js';
 import { resetAttachedTabs } from '../src/tools/cdp.js';
-import { setSettings } from '../src/storage.js';
+import { onTab } from '../src/tools/tab-chain.js';
+import { getAudit, setSettings } from '../src/storage.js';
 
 type Calls = {
   removed: number[];
@@ -78,7 +89,7 @@ function installChromeMock(opts: { removeFails?: Set<number>; quietClose?: boole
       ...(opts.quietClose
         ? {
             async getTargets() {
-              return [11, 12, 13].map((tabId) => ({ id: `T${tabId}`, tabId, type: 'page' }));
+              return [11, 12, 13, 21].map((tabId) => ({ id: `T${tabId}`, tabId, type: 'page' }));
             },
             async attach() {},
             async sendCommand(target: { tabId: number }, method: string) {
@@ -338,6 +349,290 @@ describe('releaseTabs — the destructive path', () => {
     expect(calls.detached).toEqual([11]);
     // The epoch is kept, so a survivor stays trackable in the popup's sweep.
     expect(getEpoch(11)).toBe(e1);
+  });
+});
+
+describe('release by connection group', () => {
+  beforeEach(() => {
+    clearAllEpochs();
+    resetAttachedTabs();
+    setBrokerMode(true);
+  });
+
+  it.each([false, true])(
+    'releases a popup opened after the last reply (restart: %s)',
+    async (restart) => {
+      const calls = installChromeMock({ quietClose: true });
+      const epoch = mintEpoch(11, 'same label', 'finished');
+      mintEpoch(13, 'same label', 'live');
+      endAction(11, 0);
+      expect(adoptOpenedTab(12, 11, 'https://example.test', 4000)).toBe(true);
+      if (restart) {
+        await persistEpochs();
+        clearAllEpochs();
+        await loadEpochs();
+        setBrokerMode(true);
+        expect(takeAdoptedTabs(11)).toEqual([]);
+      }
+
+      const result = await runTool('_release_tabs', {
+        tabs: [
+          { tabId: 11, epoch },
+          { tabId: 13, epoch: 'recycled' },
+        ],
+        group: 'finished',
+      });
+      expect(result).toEqual({ released: 2, closed: 2 });
+      expect(calls.closedQuietly).toEqual([11, 12]);
+      expect(calls.detached).toEqual([]);
+      expect(agentTabInfo()).toMatchObject([{ tabId: 13, group: 'live', orphaned: false }]);
+    },
+  );
+
+  it('reports adoptions even when onRemoved drops the opener before close_tab returns', async () => {
+    const calls = installChromeMock({ quietClose: true });
+    const epoch = mintEpoch(11, 'writer', 'a');
+    endAction(11);
+    expect(adoptOpenedTab(12, 11)).toBe(true);
+    chrome.tabs.onRemoved.addListener(dropEpoch);
+    const getTargets = chrome.debugger.getTargets;
+    chrome.debugger.getTargets = async () => {
+      // Another popup arrives while Chrome is closing the opener.
+      expect(adoptOpenedTab(13, 11)).toBe(true);
+      return getTargets();
+    };
+
+    const result = await runTool('close_tab', { tabId: 11, expectedEpoch: epoch });
+    expect(calls.closedQuietly).toEqual([11]);
+    expect(getEpoch(11)).toBeUndefined();
+    expect(result).toEqual({
+      closed: 11,
+      openedTabs: [
+        { tabId: 12, epoch: getEpoch(12) },
+        { tabId: 13, epoch: getEpoch(13) },
+      ],
+    });
+    expect(takeAdoptedTabs(11)).toEqual([]);
+  });
+
+  it('leaves the report pending when a close fails', async () => {
+    const refused = new Set([11]);
+    installChromeMock({ removeFails: refused });
+    const args = { tabId: 11, expectedEpoch: mintEpoch(11, 'writer', 'a') };
+    endAction(11);
+    expect(adoptOpenedTab(12, 11)).toBe(true);
+    await expect(runTool('close_tab', args)).rejects.toThrow('tab refused to close');
+    refused.clear();
+    expect(await runTool('close_tab', args)).toEqual({
+      closed: 11,
+      openedTabs: [{ tabId: 12, epoch: getEpoch(12) }],
+    });
+    expect(takeAdoptedTabs(11)).toEqual([]);
+  });
+
+  it('respects the popup keep setting and stops adopting from a handed-back opener', async () => {
+    const calls = installChromeMock({ quietClose: true });
+    await setSettings({ keepAgentTabsOnDisconnect: true });
+    mintEpoch(11, 'writer', 'a');
+    endAction(11);
+    expect((await releaseTabs({ tabs: [], group: 'a' })).data).toEqual({ released: 1, closed: 0 });
+    expect(calls.detached).toEqual([11]);
+    expect(adoptOpenedTab(12, 11)).toBe(false);
+  });
+
+  it('takes a synchronous snapshot, hands human tabs back and skips them on replay', async () => {
+    const calls = installChromeMock({ quietClose: true });
+    const human = mintEpoch(11, 'writer', 'a');
+    markHumanTab(11);
+    mintEpoch(12, 'writer', 'a');
+    mintEpoch(13, 'writer', 'a');
+    const mock = (globalThis as unknown as { chrome: Record<string, any> }).chrome;
+    mock.tabs.get = async (id: number) => ({ id, active: id === 12, windowId: 5 });
+    mock.windows = { get: async () => ({ focused: true }) };
+
+    const pending = releaseTabs({ tabs: [], group: 'a' });
+    const recycled = mintEpoch(13, 'writer', 'a');
+    expect((await pending).data).toEqual({ released: 2, closed: 0 });
+    expect(getEpoch(13)).toBe(recycled);
+    expect(tabIsOrphaned(13)).toBe(false);
+    dropEpoch(13);
+    mock.windows.get = async () => ({ focused: false });
+    const replay = await releaseTabs({ tabs: [{ tabId: 11, epoch: human }], group: 'a' });
+    expect(replay.data).toEqual({ released: 0, closed: 0 });
+    expect(calls.closedQuietly).toEqual([]);
+    expect(calls.detached.sort()).toEqual([11, 12]);
+    expect(tabIsOrphaned(11)).toBe(true);
+    expect(tabIsOrphaned(12)).toBe(true);
+  });
+
+  it('combines explicit legacy entries with the group and preserves keep after a lost reply', async () => {
+    const calls = installChromeMock({ quietClose: true });
+    const epoch = mintEpoch(11);
+    mintEpoch(12, 'writer', 'a');
+    mintEpoch(13);
+    const args = { tabs: [{ tabId: 11, epoch }], group: 'a' };
+    expect((await releaseTabs({ ...args, keep: true })).data).toEqual({ released: 2, closed: 0 });
+    expect((await releaseTabs(args)).data).toEqual({ released: 0, closed: 0 });
+    expect(calls.detached).toEqual([11, 12]);
+    expect(calls.closedQuietly).toEqual([]);
+  });
+
+  it('never closes a tab an overlapping repeat has handed back', async () => {
+    const calls = installChromeMock({ quietClose: true });
+    mintEpoch(11, 'writer', 'a');
+    const lookup = chrome.debugger.getTargets;
+    let answer = (): void => undefined;
+    chrome.debugger.getTargets = async () => {
+      await new Promise<void>((go) => (answer = go));
+      return lookup();
+    };
+    const first = releaseTabs({ tabs: [], group: 'a' });
+    await new Promise((r) => setTimeout(r, 5));
+    await setSettings({ keepAgentTabsOnDisconnect: true });
+    expect((await releaseTabs({ tabs: [], group: 'a' })).data).toEqual({ released: 1, closed: 0 });
+    answer();
+    expect((await first).data).toEqual({ released: 0, closed: 0 });
+    expect(calls.closedQuietly).toEqual([]);
+    expect(tabIsOrphaned(11)).toBe(true);
+  });
+
+  it('keeps a tab that comes to the front while the debugger attaches to close it', async () => {
+    const calls = installChromeMock({ quietClose: true });
+    mintEpoch(11, 'writer', 'a');
+    let front = false;
+    const mock = (globalThis as unknown as { chrome: Record<string, any> }).chrome;
+    mock.tabs.get = async (id: number) => ({ id, active: true, windowId: 5 });
+    mock.windows = { get: async () => ({ focused: front }) };
+    mock.debugger.attach = async () => void (front = true);
+    expect((await releaseTabs({ tabs: [], group: 'a' })).data).toEqual({ released: 1, closed: 0 });
+    expect(calls.closedQuietly).toEqual([]);
+  });
+
+  it('waits for a call still running on the tab, and lets none start on it later', async () => {
+    const calls = installChromeMock({ quietClose: true });
+    const epoch = mintEpoch(11, 'writer', 'a');
+    markHumanTab(11);
+    let finish = (): void => undefined;
+    const running = onTab(11, () => new Promise<void>((go) => (finish = go)));
+    const release = releaseTabs({ tabs: [], group: 'a' });
+    const queued = runTool('reload', { tabId: 11, expectedEpoch: epoch });
+    const refused = expect(queued).rejects.toMatchObject({ code: 'tab_gone' });
+    await new Promise((r) => setTimeout(r, 5));
+    expect(calls.detached).toEqual([]);
+    finish();
+    await running;
+    expect((await release).data).toEqual({ released: 1, closed: 0 });
+    await refused;
+    expect(calls.detached).toEqual([11]);
+  });
+
+  it('does not wait forever for one that is stuck, nor hold up the other tabs', async () => {
+    const calls = installChromeMock({ quietClose: true });
+    mintEpoch(21, 'writer', 'a'); // its queue stays stuck: used by no other test
+    mintEpoch(12, 'writer', 'a');
+    vi.useFakeTimers();
+    try {
+      void onTab(21, () => new Promise(() => undefined));
+      const release = releaseTabs({ tabs: [], group: 'a' });
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(calls.closedQuietly).toEqual([12]);
+      await vi.advanceTimersByTimeAsync(RELEASE_WAIT_MS);
+      expect((await release).data).toEqual({ released: 2, closed: 2 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('releases what an ended session still opens, and only that', async () => {
+    const calls = installChromeMock({ quietClose: true });
+    mintEpoch(11, 'writer', 'a');
+    releaseLateTabs(); // still connected
+    await new Promise((r) => setTimeout(r, 5));
+    expect(calls.closedQuietly).toEqual([]);
+    dropEpoch(11);
+    await releaseTabs({ tabs: [], group: 'a' });
+    // A `navigate` that was still opening its tab gets it only now.
+    mintEpoch(12, 'writer', 'a');
+    mintEpoch(13, 'writer', 'b');
+    releaseLateTabs();
+    await vi.waitFor(() => expect(calls.closedQuietly).toEqual([12]));
+    expect(getEpoch(13)).toBeDefined();
+  });
+
+  it('keeps those as well when the session asked for that, even if a repeat does not say so', async () => {
+    const calls = installChromeMock({ quietClose: true });
+    await releaseTabs({ tabs: [], group: 'a', keep: true });
+    await releaseTabs({ tabs: [], group: 'a' });
+    mintEpoch(12, 'writer', 'a');
+    releaseLateTabs();
+    await vi.waitFor(() => expect(tabIsOrphaned(12)).toBe(true));
+    expect(calls.closedQuietly).toEqual([]);
+  });
+
+  it('is not confirmed until the next worker would know of it', async () => {
+    installChromeMock({ quietClose: true });
+    mintEpoch(11, 'writer', 'a');
+    const set = chrome.storage.session.set;
+    chrome.storage.session.set = async () => {
+      throw new Error('quota');
+    };
+    await expect(releaseTabs({ tabs: [], group: 'a', keep: true })).rejects.toThrow(/saved/);
+    chrome.storage.session.set = set;
+    await releaseTabs({ tabs: [], group: 'a', keep: true });
+    clearAllEpochs();
+    await loadEpochs();
+    expect(tabIsOrphaned(11)).toBe(true);
+  });
+
+  it('is not confirmed by a repeat while the first is yet to be saved', async () => {
+    installChromeMock({ quietClose: true });
+    mintEpoch(11, 'writer', 'a');
+    const args = { tabs: [], group: 'a', keep: true };
+    chrome.storage.session.set = () =>
+      new Promise((_, reject) => setTimeout(() => reject(new Error('quota')), 20));
+    const both = await Promise.allSettled([releaseTabs(args), releaseTabs(args)]);
+    expect(both.map((r) => r.status)).toEqual(['rejected', 'rejected']);
+  });
+
+  it('keeps a late tab when that was the setting as the session ended', async () => {
+    const calls = installChromeMock({ quietClose: true });
+    await setSettings({ keepAgentTabsOnDisconnect: true });
+    await releaseTabs({ tabs: [], group: 'a' });
+    await setSettings({ keepAgentTabsOnDisconnect: false });
+    mintEpoch(12, 'writer', 'a');
+    releaseLateTabs();
+    await vi.waitFor(() => expect(tabIsOrphaned(12)).toBe(true));
+    expect(calls.closedQuietly).toEqual([]);
+  });
+
+  it('touches nothing while paused, and looks again on the next ack', async () => {
+    const calls = installChromeMock({ quietClose: true });
+    mintEpoch(11, 'writer', 'a');
+    let finish = (): void => undefined;
+    const running = onTab(11, () => new Promise<void>((go) => (finish = go)));
+    const release = releaseTabs({ tabs: [], group: 'a' });
+    const refused = expect(release).rejects.toMatchObject({ code: 'paused' });
+    await new Promise((r) => setTimeout(r, 5));
+    await setSettings({ paused: true });
+    mintEpoch(12, 'writer', 'a');
+    releaseLateTabs();
+    finish();
+    await running;
+    await refused;
+    await new Promise((r) => setTimeout(r, 5));
+    expect(calls.closedQuietly).toEqual([]);
+    expect(calls.detached).toEqual([]);
+    await setSettings({ paused: false });
+    releaseLateTabs();
+    await vi.waitFor(() => expect(calls.closedQuietly).toEqual([11, 12]));
+  });
+
+  it('never stores the release group in the audit log', async () => {
+    installChromeMock();
+    await runTool('_release_tabs', { tabs: [], group: 'private-key' });
+    const rows = await getAudit();
+    expect(rows).toMatchObject([{ tool: '_release_tabs', ok: true }]);
+    expect(JSON.stringify(rows)).not.toContain('private-key');
   });
 });
 

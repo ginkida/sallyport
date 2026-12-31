@@ -1,6 +1,6 @@
 import { matchAllowlist } from '../allowlist.js';
 import { getAllowlist, type AllowEntry } from '../storage.js';
-import { budgetLeft } from './budget.js';
+import { budgetLeft, NAVIGATION_WAIT_MS } from './budget.js';
 import { BridgeError } from './errors.js';
 import { getTabOrGone } from './tab-resolve.js';
 
@@ -66,6 +66,20 @@ export async function ensureStillAllowed(tabId: number): Promise<string | undefi
   return (await stillAllowed(tabId)).url;
 }
 
+/** Refuse a step whose caller has already been told the call failed: the daemon
+ * gives up on a call soon after its budget is gone, and an action done after
+ * that is one nobody knows about — or one the agent then repeats. Whatever held
+ * the call up (its place in the tab's queue, a busy page) is behind us here, so
+ * ask right before EVERY side effect that follows a wait. */
+export function ensureTimeLeft(startedAt: number | undefined, done = 'it was not done'): void {
+  if (budgetLeft(startedAt, Date.now()) > 0) return;
+  throw new BridgeError(
+    'page_navigating',
+    'the call ran out of time before this step (a busy page, or calls queued on the tab) — ' +
+      `${done}; check the page, then retry`,
+  );
+}
+
 /** The same, plus whether the tab is already on its way elsewhere (`moving`).
  * A loop must not read such a tab on this tick: the read would be held until
  * the commit and answered by the next page, which nobody has approved yet (see
@@ -79,9 +93,6 @@ export async function stillAllowed(
   return { url: tab.url, moving: !!tab.pendingUrl };
 }
 
-/** How long a gate waits for a navigation already under way to commit or give
- * up before it refuses (`page_navigating`), and how often it looks. */
-export const NAVIGATION_WAIT_MS = 10_000;
 const NAVIGATION_POLL_MS = 50;
 
 /** The tab once no navigation is pending on it.
@@ -130,13 +141,6 @@ export async function ensureDocumentAllowed(
 ): Promise<string> {
   const { url } = await settledTab(tabId, startedAt);
   await check(url);
-  // Whatever held the call up until now, its caller has been told it failed.
-  if (budgetLeft(startedAt, Date.now()) <= 0) {
-    throw new BridgeError(
-      'page_navigating',
-      'the call ran out of time before this step (a busy page, or calls queued on the tab) — ' +
-        'it was not done; check the page, then retry',
-    );
-  }
+  ensureTimeLeft(startedAt);
   return url!;
 }

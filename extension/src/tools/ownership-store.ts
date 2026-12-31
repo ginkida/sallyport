@@ -16,6 +16,7 @@
  * `sallyport-daemon exec`). */
 
 import { getSettings } from '../storage.js';
+import { BridgeError } from './errors.js';
 import {
   agentTabInfo,
   dropEpoch,
@@ -29,12 +30,27 @@ import { closeAgentTab, pageTargets } from './quiet-leave.js';
 
 const STORE_KEY = 'sallyport_epochs';
 
-/** Snapshot the in-memory epoch map into chrome.storage.session. */
-export async function persistEpochs(): Promise<void> {
+/** The stored map could not be read. */
+let unread = false;
+
+/** Snapshot the in-memory epoch map into chrome.storage.session. Returns whether
+ * that worked. */
+export async function persistEpochs(): Promise<boolean> {
   try {
     await chrome.storage.session.set({ [STORE_KEY]: serializeEpochs() });
+    return true;
   } catch {
     // best-effort: a failed persist only costs us reconciliation on next wake.
+    return false;
+  }
+}
+
+/** For a release, which the daemon forgets once it is confirmed: would the next
+ * worker know what this one does? Throws if not, and the daemon asks again.
+ * Always writes: another release may have a write under way that is yet to fail. */
+export async function requireEpochsSaved(): Promise<void> {
+  if (!(await persistEpochs()) || unread) {
+    throw new BridgeError('error', 'the record of agent tabs could not be read or saved');
   }
 }
 
@@ -64,7 +80,8 @@ export async function loadEpochs(): Promise<void> {
     const got = await chrome.storage.session.get(STORE_KEY);
     hydrateEpochs((got as Record<string, unknown>)[STORE_KEY]);
   } catch {
-    // no snapshot / storage unavailable — start from an empty map.
+    // storage unavailable — start from an empty map.
+    unread = true;
   } finally {
     loaded = true;
     markLoaded();

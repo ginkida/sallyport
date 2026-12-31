@@ -2,7 +2,7 @@ import { collectInteractive } from './axtree.js';
 import { attach, looksLikeLostContextError } from './cdp.js';
 import { BridgeError } from './errors.js';
 import { readDocument } from './document-gate.js';
-import { ensureAllowed } from './gates.js';
+import { awaitSettledTab, ensureAllowed } from './gates.js';
 import {
   capMatches,
   matchElements,
@@ -120,6 +120,7 @@ export const find: Tool = async (args, ctx) => {
   const asked = parseFindTimeout(args.timeoutMs);
   const tab = await resolveTab(args);
   await ensureAllowed(tab.url);
+  await awaitSettledTab(tab, ctx?.startedAt);
   await attach(tab.id!);
   // What the CALL has left (budget.ts), not a fresh allowance — measured after
   // attach, whose time is the call's too.

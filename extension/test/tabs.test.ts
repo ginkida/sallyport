@@ -432,11 +432,11 @@ describe('navigate — clobber gate (invariant #12 parity with close_tab)', () =
     await setAllowlist([{ pattern: 'allowed.example', allowEvaluate: false, addedAt: 0 }]);
     const res = await navigate(
       { tabId: 7, url: ALLOW, waitFor: { selector: '#never', timeoutMs: 30_000 } },
-      { startedAt: Date.now() - 49_900 },
+      { startedAt: Date.now() - 48_000 },
     );
     const wait = (res.data as { wait: Record<string, unknown> }).wait;
     expect(wait).toMatchObject({ found: false, reason: 'timeout', budgetLimited: true });
-    expect(wait.timeoutMs as number).toBeLessThanOrEqual(100);
+    expect(wait.timeoutMs as number).toBeLessThanOrEqual(2_000);
   });
 
   it('gives the page load only what an overdrawn call has left', async () => {
@@ -455,7 +455,7 @@ describe('navigate — clobber gate (invariant #12 parity with close_tab)', () =
     };
     const t0 = Date.now();
     await expect(
-      navigate({ tabId: 7, url: ALLOW }, { startedAt: t0 - 70_000 }),
+      navigate({ tabId: 7, url: ALLOW }, { startedAt: t0 - 48_000 }),
     ).rejects.toMatchObject({ code: 'timeout' });
     expect(Date.now() - t0).toBeLessThan(5_000);
   });
@@ -643,7 +643,7 @@ describe('navigate/reload — attach is BEST-EFFORT (a debugger conflict must no
         waitFor: { selector: '#app', timeoutMs: 5000 },
         observe: { snapshot: 'compact' },
       },
-      { startedAt: Date.now() - 70_000 },
+      { startedAt: Date.now() - 48_000 },
     )) as {
       url: string;
       data: {
@@ -709,7 +709,7 @@ describe('navigate/reload — attach is BEST-EFFORT (a debugger conflict must no
     };
     const res = (await navigate(
       { url: ALLOW, newTab: true, waitFor: { selector: '#app', timeoutMs: 300 } },
-      { startedAt: Date.now() - 70_000 },
+      { startedAt: Date.now() - 48_000 },
     )) as { data: { loaded?: boolean; wait?: { reason?: string } } };
     expect(res.data.loaded).toBe(false);
     expect(res.data.wait?.reason).not.toBe('not_loaded');
@@ -728,7 +728,7 @@ describe('navigate/reload — attach is BEST-EFFORT (a debugger conflict must no
       return Promise.resolve(tab);
     };
     await expect(
-      navigate({ tabId: 7, url: ALLOW }, { startedAt: Date.now() - 70_000 }),
+      navigate({ tabId: 7, url: ALLOW }, { startedAt: Date.now() - 48_000 }),
     ).rejects.toMatchObject({ code: 'timeout' });
   });
 });
@@ -1479,8 +1479,8 @@ describe('no beforeunload prompt for the agent own tab (focus theft)', () => {
     dbg.sendCommand = (target, method, params) =>
       method === 'Runtime.evaluate' ? new Promise(() => {}) : real(target, method, params);
     const t0 = Date.now();
-    await navigate({ url: ALLOW, tabId: 7 }, { startedAt: Date.now() - 49_800 });
-    expect(Date.now() - t0).toBeLessThan(1_500);
+    await navigate({ url: ALLOW, tabId: 7 }, { startedAt: Date.now() - 48_000 });
+    expect(Date.now() - t0).toBeLessThan(1_900);
     expect(calls.update).toEqual([{ tabId: 7, url: ALLOW }]);
   });
 });

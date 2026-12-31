@@ -208,10 +208,10 @@ describe('per-call handles go into CALL_GROUP', () => {
     const { fetchInPage } = await import('../src/tools/fetch.js');
     await evaluate({ tabId: TAB, code: '1 + 1' }, undefined);
     await fetchInPage({ tabId: TAB, url: '/api/x' }, undefined);
-    expect(minted(sent)).toEqual([
-      { method: 'Runtime.evaluate', group: CALL_GROUP },
-      { method: 'Runtime.evaluate', group: CALL_GROUP },
-    ]);
+    // Each asks first whether the page is answering at all.
+    expect(minted(sent)).toEqual(
+      Array.from({ length: 4 }, () => ({ method: 'Runtime.evaluate', group: CALL_GROUP })),
+    );
   });
 });
 

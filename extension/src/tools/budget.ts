@@ -109,3 +109,7 @@ export function boundedProbe<T>(
   if (ms <= 0) return Promise.reject(onTimeout());
   return raceDeadline(send(), ms, onTimeout);
 }
+
+/** How long a gate waits for a navigation already under way to commit or give
+ * up before it refuses (`page_navigating`), and how often it looks. */
+export const NAVIGATION_WAIT_MS = 10_000;

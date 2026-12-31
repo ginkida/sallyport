@@ -8,6 +8,7 @@ import {
   ensureAllowed,
   ensureDocumentAllowed,
   ensureStillAllowed,
+  ensureTimeLeft,
 } from './gates.js';
 import { parseObserve, runObserve } from './observe.js';
 import { parseWaitFor, runEmbeddedWait } from './poll.js';
@@ -344,13 +345,24 @@ const NOTHING_TYPED = 'nothing was typed (the field may already have been cleare
 /** The insert under an armed guard. A rejected insert (the page navigated, the
  * frame went away) is reported as unconfirmed — `focus_probe_failed`, which
  * the audit redacts — never as a raw CDP error that would log the value. */
-async function guardedInsert(tabId: number, guard: FillGuard, text: string): Promise<void> {
+async function guardedInsert(
+  tabId: number,
+  guard: FillGuard,
+  text: string,
+  startedAt: number | undefined,
+): Promise<void> {
   try {
     // The guard was armed by backend node id, which a page that replaced this
     // one meanwhile may own too; the text goes to whatever the tab shows NOW.
     await ensureStillAllowed(tabId);
+    ensureTimeLeft(startedAt, 'the field was cleared, but the text was not typed');
   } catch (e) {
-    await guard.finish().catch(() => undefined);
+    // Bounded like every release on a refusal: the page may be the one hanging.
+    await raceDeadline(
+      guard.finish(),
+      GUARD_RELEASE_DEADLINE_MS,
+      () => new Error('guard release timed out'),
+    ).catch(() => undefined);
     throw e;
   }
   let failed = false;
@@ -812,6 +824,7 @@ export const fill: Tool = async (args, ctx) => {
     );
   }
   const target = await bindFillTarget(tab.id!, objectId);
+  ensureTimeLeft(ctx?.startedAt);
 
   if (method === 'insertText' || target.editorFrame) {
     // Clear via the fixed function above, then type through CDP — the page
@@ -840,7 +853,7 @@ export const fill: Tool = async (args, ctx) => {
         ctx?.startedAt,
       );
       writeNode = guard.writeNode;
-      await guardedInsert(tab.id!, guard, value);
+      await guardedInsert(tab.id!, guard, value, ctx?.startedAt);
     }
     const landed =
       args.allowPassword === true || value === ''
@@ -930,6 +943,7 @@ export const fill: Tool = async (args, ctx) => {
   // passed above, so the fallback can't slip text into a password field.
   const stuck = res.applied === value || (value !== '' && res.applied.includes(value));
   if (!stuck) {
+    ensureTimeLeft(ctx?.startedAt, 'the page did not keep the value, and it was not typed either');
     const fbPrep = await cdp<{ result: { value?: { tag: string; focused?: boolean } } }>(
       tab.id!,
       'Runtime.callFunctionOn',
@@ -948,7 +962,7 @@ export const fill: Tool = async (args, ctx) => {
         ctx?.startedAt,
       );
       fbWriteNode = guard.writeNode;
-      await guardedInsert(tab.id!, guard, value);
+      await guardedInsert(tab.id!, guard, value, ctx?.startedAt);
     }
     const fbLanded =
       args.allowPassword === true || value === ''

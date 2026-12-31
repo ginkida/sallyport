@@ -6,6 +6,58 @@ uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.29.1] — 2027-01-01
+
+Fixes from a review of 0.29.0. Same wire protocol as 0.29.0. Coming from 0.28 or
+older, update the daemon and the extension together.
+
+### Security
+
+- **Clicks are held to the right iframe on scaled pages too.** On a page shown
+  at another scale (a wide page under a mobile `set_viewport`, a page that sets
+  its own `initial-scale`) `mouse_click` and `hover` checked a different point
+  than the one they clicked, so a click could reach a frame of a site off the
+  allowlist. The same went for a frame inside an allowed frame under an emulated
+  pixel ratio.
+- A double or triple click whose first click navigates stops there. The next
+  press used to be sent to whatever was under the pointer by then: a frame
+  nobody had checked, or a control on the next page. The result says how many
+  were sent (`clicksSent`).
+- The extension obeys nothing on a connection whose handshake timed out. A frame
+  still queued on it at that moment was run, though the daemon had never proved
+  it knew the secret of THIS connection.
+
+### Fixed
+
+- A finished session leaves no tabs behind in the cases that were missed: a page
+  opened by one of its tabs after its last call, a tab it was still opening when
+  it disconnected, and everything it had when the extension was not connected at
+  that moment (the release is now sent again once it reconnects).
+  `close_tab` reports the pages the closed tab had opened (`openedTabs`), so they
+  can still be used.
+- A session's release waits for a call still running on the tab, so that call can
+  no longer go on driving a tab that was handed back to you. A tab you bring to
+  the front at the last moment is kept.
+- `find`, `screenshot`, `print_to_pdf`, `console_tail`, `network_tail` and
+  `handle_dialog` no longer hang, and block the tab for later calls, while the
+  tab is on its way to a page that does not answer. The last three also name the
+  page the tab arrived at and refuse one off the allowlist.
+- A call whose time ran out no longer acts afterwards in the cases 0.29.0 left:
+  `close_tab`, `navigate` and `reload` queued behind a stuck call, typing,
+  `fill` and `upload` into a page that answered a check too late, a window opened
+  behind that of another session, a dialog answer prepared too late, and
+  `screenshot` with `bringToFront`. `evaluate` and `fetch_in_page` send their
+  code only to a page that is answering: a busy one used to run it after the
+  timeout was reported. `fetch_timeout` now says the request may have been sent.
+- `screenshot` no longer switches tabs in your window when you drag the agent's
+  tab there just before the picture is taken.
+
+### Known gap
+
+- A page opened by an agent tab that is not the active one in its window is still
+  not tracked, and stays open after the session: Chrome names another tab as its
+  opener. 0.29.0 did the same.
+
 ## [0.29.0] — 2027-01-01
 
 **Update the daemon and the extension together.** The handshake changed (below),
@@ -3390,7 +3442,8 @@ client) and Chrome, end-to-end tested on a real page.
   state wasn't exactly `connected`; now visible in any "paired & not paused"
   state, with dynamic helper text.
 
-[Unreleased]: https://github.com/ginkida/sallyport/compare/v0.29.0...HEAD
+[Unreleased]: https://github.com/ginkida/sallyport/compare/v0.29.1...HEAD
+[0.29.1]: https://github.com/ginkida/sallyport/compare/v0.29.0...v0.29.1
 [0.29.0]: https://github.com/ginkida/sallyport/compare/v0.28.0...v0.29.0
 [0.28.0]: https://github.com/ginkida/sallyport/compare/v0.27.0...v0.28.0
 [0.27.0]: https://github.com/ginkida/sallyport/compare/v0.26.1...v0.27.0

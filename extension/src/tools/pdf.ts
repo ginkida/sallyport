@@ -15,7 +15,7 @@
 import { attach, cdp } from './cdp.js';
 import { captureDocument } from './document-gate.js';
 import { BridgeError } from './errors.js';
-import { ensureAllowed } from './gates.js';
+import { awaitSettledTab, ensureAllowed, ensureDocumentAllowed } from './gates.js';
 import { resolveTab } from './tabs.js';
 import type { Tool } from './types.js';
 
@@ -61,7 +61,9 @@ export const printToPdf: Tool = async (args, ctx) => {
   const print = parsePrintArgs(args);
   const tab = await resolveTab(args);
   await ensureAllowed(tab.url);
+  await awaitSettledTab(tab, ctx?.startedAt);
   await attach(tab.id!);
+  await ensureDocumentAllowed(tab.id!, ctx?.startedAt);
   const { value: out, url } = await captureDocument(tab.id!, ctx?.startedAt, () =>
     cdp<{ data: string }>(tab.id!, 'Page.printToPDF', {
       landscape: print.landscape,
