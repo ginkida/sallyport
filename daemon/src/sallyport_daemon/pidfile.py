@@ -59,8 +59,8 @@ def write_pidfile(path: Path, port: int, *, mode: str | None = None) -> None:
 def remove_pidfile(path: Path) -> None:
     """Remove the pidfile only if it is still ours — a successor daemon on the
     same port may have overwritten it after we lost the bind race."""
-    with contextlib.suppress(OSError, ValueError):
-        if json.loads(path.read_text()).get("pid") == os.getpid():
+    if (read_pidfile(path) or {}).get("pid") == os.getpid():
+        with contextlib.suppress(OSError):
             path.unlink()
 
 
@@ -104,6 +104,6 @@ def read_status(path: Path) -> dict[str, Any] | None:
 def remove_status(path: Path) -> None:
     """Remove the status file only if it is still ours (mirrors
     :func:`remove_pidfile` — a successor on the same port may own it now)."""
-    with contextlib.suppress(OSError, ValueError):
-        if json.loads(path.read_text()).get("pid") == os.getpid():
+    if (read_status(path) or {}).get("pid") == os.getpid():
+        with contextlib.suppress(OSError):
             path.unlink()

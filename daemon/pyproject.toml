@@ -93,7 +93,8 @@ ignore = ["S101"]  # allow asserts in tests
 "tests/**" = ["S105", "S106", "S311", "S603", "ASYNC230", "ASYNC240"]
 
 [tool.mypy]
-python_version = "3.10"
+# No python_version: CI runs mypy under every Python we support, each with the
+# library versions that Python gets (anyio 4.17 no longer type-checks as 3.10).
 strict = true
 warn_return_any = true
 warn_unused_ignores = true
