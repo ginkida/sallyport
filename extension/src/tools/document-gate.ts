@@ -131,7 +131,8 @@ export function boundExpression(code: string, url: string, moved: string): strin
  * even for a POST. The marker is random, so a page cannot fake it to have the
  * code run twice.
  *
- * `spent` = too little of the call's budget is left to send anything;
+ * `spent` = nothing was sent: the page did not answer, or too little of the
+ * call's budget is left;
  * `timedOut` = sent, and not settled in time. */
 export async function evaluateInDocument(
   tabId: number,
@@ -142,6 +143,16 @@ export async function evaluateInDocument(
 ): Promise<{ out: Evaluated; url: string }> {
   for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
     const url = await ensureDocumentAllowed(tabId, startedAt, check);
+    if (stepDeadlineMs(startedAt, Date.now()) < MIN_STEP_MS) throw errors.spent();
+    // Is the page answering at all? What is sent to a busy one runs when it gets
+    // to it, which may be long after the caller was told of a timeout, and a
+    // command once sent cannot be taken back. So the code goes out only behind
+    // an answer.
+    await raceDeadline(
+      cdp(tabId, 'Runtime.evaluate', { expression: '0', objectGroup: CALL_GROUP }),
+      stepDeadlineMs(startedAt, Date.now()),
+      errors.spent,
+    );
     const deadlineMs = stepDeadlineMs(startedAt, Date.now());
     if (deadlineMs < MIN_STEP_MS) throw errors.spent();
     const moved = `sallyport: page moved ${crypto.randomUUID()}`;

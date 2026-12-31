@@ -195,7 +195,13 @@ async function muteQuietly(tab: chrome.tabs.Tab | undefined): Promise<void> {
 /** Create a new agent-owned tab loading `url` in the calling session's
  * dedicated, non-focused agent window. The tab is never made active, so the
  * human's focus is never stolen. */
-export async function createAgentTab(url: string, session?: string): Promise<chrome.tabs.Tab> {
+export async function createAgentTab(
+  url: string,
+  session?: string,
+  /** Asked right before Chrome is told to open anything; throws to call it off.
+   * Creations queue behind each other, so an earlier check may be stale. */
+  ready: () => void = () => undefined,
+): Promise<chrome.tabs.Tab> {
   const key = slot(session);
   await loadWindows();
 
@@ -208,6 +214,7 @@ export async function createAgentTab(url: string, session?: string): Promise<chr
       await persistWindows();
     }
     if (windowBySession.has(key)) {
+      ready();
       const tab = await tabInWindow(known, url);
       await muteQuietly(tab);
       return tab;
@@ -220,7 +227,10 @@ export async function createAgentTab(url: string, session?: string): Promise<chr
   let pending = creating.get(key);
   const isCreator = pending === undefined;
   if (pending === undefined) {
-    pending = serialiseCreation(() => createWindowFor(key, url));
+    pending = serialiseCreation(async () => {
+      ready();
+      return createWindowFor(key, url);
+    });
     creating.set(key, pending);
     void pending.catch(() => undefined).then(() => creating.delete(key));
   }
@@ -229,6 +239,7 @@ export async function createAgentTab(url: string, session?: string): Promise<chr
   if (!isCreator) {
     // Someone else's create made the window (and consumed its first tab for
     // their own url) — take a second tab in it.
+    ready();
     const tab = await tabInWindow(win.id ?? -1, url);
     await muteQuietly(tab);
     return tab;

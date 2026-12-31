@@ -569,7 +569,9 @@ export class BridgeConnection {
       return;
     }
     if (this.ws !== ws) return;
-    if (this.handshake?.ws === ws && !this.completeHandshake(ws, env)) return;
+    // Asked of the STATE, not of `handshake`: a timed-out handshake is null too,
+    // and its socket stays current until the close event arrives.
+    if (this.state !== 'connected' && !this.completeHandshake(ws, env)) return;
     // `handleEnvelope` is async (it dispatches tools and signs the reply).
     // Awaiting it here and catching keeps a failure in tool execution or
     // signing from becoming an unhandled promise rejection — mirrors the

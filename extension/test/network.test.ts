@@ -3,7 +3,11 @@ import type { NetworkEntry } from '../src/tools/network-capture.js';
 
 const state = vi.hoisted(() => ({ enabled: true, entries: [] as NetworkEntry[] }));
 vi.mock('../src/tools/cdp.js', () => ({ attach: vi.fn() }));
-vi.mock('../src/tools/gates.js', () => ({ ensureAllowed: vi.fn() }));
+vi.mock('../src/tools/gates.js', () => ({
+  ensureAllowed: vi.fn(),
+  awaitSettledTab: vi.fn(),
+  ensureDocumentAllowed: vi.fn(async () => 'https://example.com'),
+}));
 vi.mock('../src/tools/tabs.js', () => ({
   resolveTab: vi.fn(async () => ({ id: 1, url: 'https://example.com' })),
 }));

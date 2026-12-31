@@ -340,3 +340,71 @@ describe('the deadline never exceeds what the call has left', () => {
     expect(sent('Input.insertText')).toHaveLength(0);
   });
 });
+
+describe('a page that answers a check only after the call is over', () => {
+  it('fill lets go of the tab though the page answers nothing more', async () => {
+    const { runTool } = await load();
+    override = (method, params) => {
+      if (method === 'Page.createIsolatedWorld') {
+        return new Promise((go) => setTimeout(() => go({ executionContextId: 3 }), 51_000));
+      }
+      if (method === 'Accessibility.queryAXTree') return { nodes: [focusedAxNode(5)] };
+      if (method === 'Runtime.callFunctionOn' && params?.executionContextId === 3) {
+        return { result: { objectId: 'guard' } };
+      }
+      if (method === 'Runtime.evaluate') return { result: { objectId: 'guard' } };
+      return method === 'Runtime.releaseObjectGroup' || params?.objectId === 'guard'
+        ? new Promise(() => {})
+        : undefined;
+    };
+    const call = track(
+      runTool('fill', { tabId: TAB, selector: '#pw', value: 'hunter2', method: 'insertText' }),
+    );
+    await vi.advanceTimersByTimeAsync(54_000);
+    expect(call.settled).toBe(true);
+    expect(sent('Input.insertText')).toHaveLength(0);
+  });
+
+  /** What changes the page: input, a write probe, files. */
+  const acted = (): string[] =>
+    calls
+      .filter(
+        (c) =>
+          c.method.startsWith('Input.') ||
+          c.method === 'DOM.setFileInputFiles' ||
+          (c.method === 'Runtime.callFunctionOn' &&
+            /setter\.call|execCommand|\.value = /.test(String(c.params?.functionDeclaration))),
+      )
+      .map((c) => c.method);
+
+  it.each([
+    ['key_type', { text: 'v' }, 'DOM.describeNode'],
+    ['send_keys', { keys: 'a' }, 'DOM.describeNode'],
+    ['fill', { selector: '#x', value: 'v' }, 'DOM.describeNode'],
+    ['fill', { selector: '#x', value: 'v', method: 'insertText' }, 'DOM.describeNode'],
+    ['upload', { selector: '#x', paths: ['/tmp/f'] }, 'Runtime.callFunctionOn'],
+  ])('%s %j does nothing any more', async (name, args, slow) => {
+    const held = deferred<void>();
+    override = (method) => {
+      if (method === 'Accessibility.getFullAXTree') return { nodes: [focusedAxNode(5)] };
+      if (method !== slow) return undefined;
+      return held.promise.then(() =>
+        slow === 'DOM.describeNode'
+          ? defaults(slow)
+          : { result: { value: { tag: 'INPUT', type: 'file', multiple: false } } },
+      );
+    };
+    const { setAllowlist } = await import('../src/storage.js');
+    await setAllowlist([{ pattern: 'app.example.com', allowEvaluate: false, addedAt: 0 }]);
+    const { runTool } = await import('../src/tools.js');
+    const late = expect(runTool(name, { tabId: TAB, ...args })).rejects.toMatchObject({
+      code: 'page_navigating',
+    });
+    await vi.advanceTimersByTimeAsync(51_000);
+    expect(calls.some((c) => c.method === slow)).toBe(true);
+    held.resolve();
+    await vi.advanceTimersByTimeAsync(2_000);
+    await late;
+    expect(acted()).toEqual([]);
+  });
+});

@@ -515,7 +515,7 @@ export async function disarmBeforeUnload(
   const ms = Math.min(DISARM_DEADLINE_MS, budgetLeft(startedAt, Date.now()));
   if (ms <= 0) return null;
   const token: DisarmToken = { abandoned: false, sent: null };
-  await cancelPendingNavigation(tabId);
+  await cancelPendingNavigation(tabId, startedAt);
   try {
     return await raceDeadline(
       disarmInner(tabId, token, startedAt),
@@ -536,11 +536,13 @@ export async function disarmBeforeUnload(
  * browser and cancels that navigation, releasing the held commands. Only when
  * one is pending (`pendingUrl`): on a committed page it would needlessly stop
  * subresource loads. The agent is about to navigate this tab anyway, so the
- * pending navigation was going to be replaced regardless. Best-effort. */
-export async function cancelPendingNavigation(tabId: number): Promise<boolean> {
+ * pending navigation was going to be replaced regardless. Best-effort, and not
+ * at all when the call may run out before it can issue the replacement. */
+export async function cancelPendingNavigation(tabId: number, startedAt?: number): Promise<boolean> {
   try {
     const tab = await chrome.tabs.get(tabId);
     if (!tab.pendingUrl) return false;
+    if (budgetLeft(startedAt, Date.now()) <= 2 * DISARM_DEADLINE_MS) return false;
     await raceDeadline(cdp(tabId, 'Page.stopLoading'), DISARM_DEADLINE_MS, () => new Error('stop'));
     return true;
   } catch {

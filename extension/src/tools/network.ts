@@ -15,7 +15,7 @@
 import { matchAllowlist } from '../allowlist.js';
 import { getAllowlist, getSettings } from '../storage.js';
 import { attach } from './cdp.js';
-import { ensureAllowed } from './gates.js';
+import { awaitSettledTab, ensureAllowed, ensureDocumentAllowed } from './gates.js';
 import {
   applyResponseBudget,
   filterNetworkEntries,
@@ -25,17 +25,19 @@ import {
 import { resolveTab } from './tabs.js';
 import type { Tool } from './types.js';
 
-export const networkTail: Tool = async (args) => {
+export const networkTail: Tool = async (args, ctx) => {
   const { limit, filter } = parseNetworkArgs(args);
   const tab = await resolveTab(args);
   await ensureAllowed(tab.url);
+  await awaitSettledTab(tab, ctx?.startedAt);
   // attach() lazily enables capture when the setting is on, so the first call
   // also starts capture going forward (no history replay).
   await attach(tab.id!);
+  const url = await ensureDocumentAllowed(tab.id!, ctx?.startedAt);
 
   const settings = await getSettings();
   if (!settings.captureNetwork) {
-    return { tabId: tab.id, url: tab.url, data: { enabled: false, entries: [] } };
+    return { tabId: tab.id, url, data: { enabled: false, entries: [] } };
   }
 
   const list = await getAllowlist();
@@ -49,7 +51,7 @@ export const networkTail: Tool = async (args) => {
   const { entries, omitted } = applyResponseBudget(matched);
   return {
     tabId: tab.id,
-    url: tab.url,
+    url,
     data: {
       enabled: true,
       entries,

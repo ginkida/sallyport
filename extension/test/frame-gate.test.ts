@@ -34,9 +34,17 @@ let hits: Record<string, { frameId: string; node: Params; box?: Params }>;
 let targets: Record<string, string>;
 let points: Array<{ target: string; x: number; y: number }>;
 let input: string[];
+/** The document the tab shows. */
+let loader: string;
 let attachedTargets: string[];
 let listed: boolean;
 let onInput: () => void;
+/** Overrides `hits` where it answers. */
+let hitAt: (target: string, x: number) => { frameId: string; backendNodeId: number } | undefined;
+/** `Page.getLayoutMetrics`, per target, where it is not the plain one. */
+let metrics: Record<string, Params>;
+/** Where the tab is on its way to. */
+let pendingUrl: string | undefined;
 /** The top document's `activeElement`, as an isolated world sees it; null = the
  * browser makes no such world. */
 let active: Params | null;
@@ -57,20 +65,28 @@ function answer(source: Source, method: string, params: Params): unknown {
   const target = source.targetId ?? '';
   switch (method) {
     case 'Page.getFrameTree':
-      if (target) return { frameTree: { frame: { id: target, url: targets[target] } } };
+      if (target) {
+        return {
+          frameTree: {
+            frame: { id: target, url: targets[target] },
+            childFrames: children.map((frame) => ({ frame })),
+          },
+        };
+      }
       return {
         frameTree: {
-          frame: { id: 'top', url: PAGE, loaderId: 'L1' },
+          frame: { id: 'top', url: PAGE, loaderId: loader },
           childFrames: children.map((frame) => ({ frame })),
         },
       };
     case 'Page.getLayoutMetrics':
+      if (metrics[target]) return metrics[target];
       return target
         ? { cssLayoutViewport: { pageX: 0, pageY: 30 } }
         : { cssVisualViewport: { pageX: 0, pageY: 900, scale: 1 } };
     case 'DOM.getNodeForLocation':
       points.push({ target, x: Number(params.x), y: Number(params.y) });
-      return { backendNodeId: 9, frameId: hits[target].frameId };
+      return hitAt(target, Number(params.x)) ?? { backendNodeId: 9, frameId: hits[target].frameId };
     case 'DOM.getBoxModel':
       return { model: hits[target].box ?? BOX };
     case 'Page.createIsolatedWorld':
@@ -113,9 +129,13 @@ beforeEach(async () => {
   targets = {};
   points = [];
   input = [];
+  loader = 'L1';
   attachedTargets = [];
   listed = false;
   onInput = () => undefined;
+  metrics = {};
+  hitAt = () => undefined;
+  pendingUrl = undefined;
   active = null;
   walks = 0;
   silent = '';
@@ -137,7 +157,7 @@ beforeEach(async () => {
     },
     runtime: { getPlatformInfo: async () => ({ os: 'linux' }) },
     tabs: {
-      get: async () => ({ id: TAB, url: PAGE, title: 't', status: 'complete' }),
+      get: async () => ({ id: TAB, url: PAGE, pendingUrl, title: 't', status: 'complete' }),
       onRemoved: { addListener() {} },
     },
     debugger: {
@@ -388,6 +408,114 @@ describe('a mouse event over a frame', () => {
     expect(attachedTargets).toEqual([]);
   });
 
+  it.each([0.28, 2])('asks at the point the event goes to at a page scale of %s', async (scale) => {
+    // Measured in Chromium: `Input.*` counts in the page's CSS px at any scale.
+    metrics[''] = { cssVisualViewport: { pageX: 10, pageY: 900, scale } };
+    await call('mouse_click', { x: 150, y: 130 });
+    expect(points[0]).toEqual({ target: '', x: 160, y: 1030 });
+  });
+
+  it('counts in the px of the frame when a pixel ratio is emulated', async () => {
+    // Measured in Chromium at deviceScaleFactor 2: the frame lays out as if
+    // zoomed, so its 400 px wide box holds 200 of its own px, and the box of a
+    // frame inside it is given in those.
+    await allow('app.example.com', 'widget.example.org');
+    metrics[''] = {
+      cssVisualViewport: { pageX: 0, pageY: 0, scale: 1 },
+      cssLayoutViewport: { pageX: 0, pageY: 0, clientWidth: 1000 },
+      layoutViewport: { clientWidth: 1000 },
+    };
+    metrics.far = {
+      cssLayoutViewport: { pageX: 0, pageY: 0, clientWidth: 200 },
+      layoutViewport: { clientWidth: 400 },
+    };
+    targets = { far: 'https://widget.example.org/', deep: PAY };
+    hits[''] = { frameId: 'top', node: OWNER };
+    const inner = [100, 80, 150, 80, 150, 120, 100, 120];
+    hits.far = {
+      frameId: 'far',
+      node: { nodeName: 'IFRAME', frameId: 'deep' },
+      box: { content: inner, border: inner, width: 50, height: 40 },
+    };
+    metrics.deep = metrics.far;
+    hits.deep = { frameId: 'deep', node: { nodeName: 'BUTTON' } };
+    // 220 px into the frame's box is 110 of its own: 10 px into the inner one.
+    await expect(call('mouse_click', { x: 330, y: 290 })).rejects.toMatchObject(REFUSED);
+    expect(points[1]).toEqual({ target: 'far', x: 110, y: 90 });
+    // The inner one has the same ratio: that is applied once, not per frame.
+    expect(points.find((p) => p.target === 'deep')).toEqual({ target: 'deep', x: 10, y: 10 });
+    expect(input).toEqual([]);
+  });
+
+  it('and holds a frame of the same process there to the allowlist at the raw point too', async () => {
+    // Measured in Chromium: that frame's process gets the event unconverted, so
+    // its own nested frames are found at 220, not at 110.
+    await allow('app.example.com', 'widget.example.org');
+    const plain = { pageX: 0, pageY: 0, clientWidth: 1000 };
+    metrics[''] = { cssLayoutViewport: plain, layoutViewport: plain };
+    metrics.far = {
+      cssLayoutViewport: { ...plain, clientWidth: 200 },
+      layoutViewport: { ...plain, clientWidth: 400 },
+    };
+    targets = { far: 'https://widget.example.org/' };
+    children = [{ id: 'pay', url: PAY }];
+    hits[''] = { frameId: 'top', node: OWNER };
+    hits.far = { frameId: 'far', node: { nodeName: 'DIV' } };
+    await call('mouse_click', { x: 330, y: 290 });
+    expect(points.slice(1, 3).map((p) => p.x)).toEqual([110, 220]);
+    input = [];
+    hitAt = (target, x) =>
+      target === 'far' && x === 220 ? { frameId: 'pay', backendNodeId: 5 } : undefined;
+    await expect(call('mouse_click', { x: 330, y: 290 })).rejects.toMatchObject(REFUSED);
+    expect(input).toEqual([]);
+  });
+
+  it('takes the border of a frame there for the page it is in', async () => {
+    await allow('app.example.com', 'widget.example.org', 'pay.example.net');
+    const plain = { pageX: 0, pageY: 0, clientWidth: 1000 };
+    metrics[''] = { cssLayoutViewport: plain, layoutViewport: plain };
+    metrics.far = {
+      cssLayoutViewport: { ...plain, clientWidth: 200 },
+      layoutViewport: { ...plain, clientWidth: 400 },
+    };
+    targets = { far: 'https://widget.example.org/', deep: PAY };
+    hits[''] = { frameId: 'top', node: OWNER };
+    // Asked at 60 and at 120; the second is on the border of the inner frame.
+    const node = { nodeName: 'IFRAME', frameId: 'deep' };
+    const content = [125, 125, 190, 125, 190, 190, 125, 190];
+    const border = [115, 115, 200, 115, 200, 200, 115, 200];
+    hits.far = { frameId: 'far', node, box: { content, border, width: 85, height: 85 } };
+    hitAt = (target, x) =>
+      target === 'far' && x === 60 ? { frameId: 'far', backendNodeId: 5 } : undefined;
+    await call('mouse_click', { x: 230, y: 230 });
+    expect(input).toContain('mousePressed');
+    // Inside it, the event may go to either page.
+    input = [];
+    hits.far.box = { content: border, border, width: 85, height: 85 };
+    await expect(call('mouse_click', { x: 230, y: 230 })).rejects.toMatchObject({
+      code: 'domain_not_allowed',
+    });
+    expect(input).toEqual([]);
+  });
+
+  it('is the same with the browser zoomed: that is in both ratios', async () => {
+    await allow('app.example.com', 'pay.example.net');
+    metrics[''] = {
+      cssVisualViewport: { pageX: 0, pageY: 0, scale: 1 },
+      layoutViewport: { clientWidth: 1000 },
+      cssLayoutViewport: { pageX: 0, pageY: 0, clientWidth: 800 },
+    };
+    metrics.far = {
+      cssLayoutViewport: { pageX: 0, pageY: 0, clientWidth: 400 },
+      layoutViewport: { clientWidth: 500 },
+    };
+    targets = { far: PAY };
+    hits[''] = { frameId: 'top', node: OWNER };
+    hits.far = { frameId: 'far', node: { nodeName: 'BUTTON' } };
+    await call('mouse_click', { x: 150, y: 130 });
+    expect(points[1]).toEqual({ target: 'far', x: 40, y: 20 });
+  });
+
   it('follows a frame inside an allowlisted frame', async () => {
     await allow('app.example.com', 'widget.example.org');
     targets = { far: 'https://widget.example.org/', deep: PAY };
@@ -447,6 +575,31 @@ describe('a mouse event over a frame', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('ends a double click whose first click started a navigation', async () => {
+    // What is under the pointer now cannot be asked, and a press would still
+    // reach the page being left: here, a frame the first click put there.
+    children = [{ id: 'pay', url: PAY }];
+    onInput = () => {
+      if (input.at(-1) === 'mouseReleased') {
+        hits[''] = { frameId: 'pay', node: { nodeName: 'BUTTON' } };
+        pendingUrl = PAGE;
+      }
+    };
+    const out = await call('mouse_click', { x: 5, y: 5, clickCount: 3 });
+    expect(out).toMatchObject({ ok: true, clickCount: 3, clicksSent: 1 });
+    expect((out as { note: string }).note).toMatch(/2 were not sent/);
+    expect(input).toEqual(['mouseMoved', 'mousePressed', 'mouseReleased']);
+  });
+
+  it('ends one whose first click has already brought another page', async () => {
+    onInput = () => {
+      if (input.at(-1) === 'mouseReleased') loader = 'L2';
+    };
+    const out = await call('mouse_click', { x: 5, y: 5, clickCount: 2 });
+    expect(out).toMatchObject({ ok: true, clickCount: 2, clicksSent: 1 });
+    expect(input).toEqual(['mouseMoved', 'mousePressed', 'mouseReleased']);
   });
 
   it('asks again before a second click', async () => {

@@ -14,21 +14,23 @@ import { matchAllowlist } from '../allowlist.js';
 import { getAllowlist, getSettings } from '../storage.js';
 import { attach } from './cdp.js';
 import { filterByAllowedOrigins, parseConsoleLimit, readConsole } from './console-capture.js';
-import { ensureAllowed } from './gates.js';
+import { awaitSettledTab, ensureAllowed, ensureDocumentAllowed } from './gates.js';
 import { resolveTab } from './tabs.js';
 import type { Tool } from './types.js';
 
-export const consoleTail: Tool = async (args) => {
+export const consoleTail: Tool = async (args, ctx) => {
   const limit = parseConsoleLimit(args.limit);
   const tab = await resolveTab(args);
   await ensureAllowed(tab.url);
+  await awaitSettledTab(tab, ctx?.startedAt);
   // attach() lazily enables capture when the setting is on, so the first call
   // also starts capture going forward (no history replay).
   await attach(tab.id!);
+  const url = await ensureDocumentAllowed(tab.id!, ctx?.startedAt);
 
   const settings = await getSettings();
   if (!settings.captureConsole) {
-    return { tabId: tab.id, url: tab.url, data: { enabled: false, entries: [] } };
+    return { tabId: tab.id, url, data: { enabled: false, entries: [] } };
   }
 
   const list = await getAllowlist();
@@ -37,7 +39,7 @@ export const consoleTail: Tool = async (args) => {
   const entries = allowed.slice(-limit);
   return {
     tabId: tab.id,
-    url: tab.url,
+    url,
     data: {
       enabled: true,
       entries,
