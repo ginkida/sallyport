@@ -27,7 +27,7 @@
 import { attach, cdp } from './cdp.js';
 import { resolveSelectorOrRef } from './resolve.js';
 import { BridgeError } from './errors.js';
-import { ensureAllowed } from './gates.js';
+import { awaitSettledTab, ensureAllowed, ensureDocumentAllowed } from './gates.js';
 import { parseObserve, runObserve } from './observe.js';
 import { parseWaitFor, runEmbeddedWait } from './poll.js';
 import { resolveTab } from './tabs.js';
@@ -334,8 +334,10 @@ export const selectOption: Tool = async (args, ctx) => {
 
   const tab = await resolveTab(args);
   await ensureAllowed(tab.url);
+  await awaitSettledTab(tab, ctx?.startedAt);
   await attach(tab.id!);
   const objectId = await resolveSelectorOrRef(tab.id!, selector, 'select_option', ctx?.startedAt);
+  const url = await ensureDocumentAllowed(tab.id!, ctx?.startedAt);
 
   const out = await cdp<{ result: { value?: ApplyResult } }>(tab.id!, 'Runtime.callFunctionOn', {
     objectId,
@@ -355,7 +357,7 @@ export const selectOption: Tool = async (args, ctx) => {
   const observed = observeSpec ? await runObserve(tab.id!, observeSpec, ctx?.startedAt) : null;
   return {
     tabId: tab.id,
-    url: tab.url,
+    url,
     data: {
       ok: true,
       tag: r.tag,

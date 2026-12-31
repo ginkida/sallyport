@@ -11,12 +11,12 @@
  */
 
 import { beforeAll, describe, expect, it } from 'vitest';
+import { frameGateUrl } from '../src/tools/frames.js';
 
 let targetIsPasswordField: (tabId: number, objectId: string) => Promise<boolean>;
 let ensureFocusLanded: (focused: boolean | undefined) => void;
 let CLICK_FN: string;
 let FILL_GUARD_FN: string;
-let frameGateUrl: (t: unknown, id: string) => string | null;
 let findBody: (n: unknown, d: number) => { backendNodeId?: unknown } | undefined;
 let FILL_READBACK_FN: string;
 let classifyApplied: typeof import('../src/tools/dom.js').classifyApplied;
@@ -32,7 +32,6 @@ beforeAll(async () => {
     ensureFocusLanded,
     CLICK_FN,
     FILL_GUARD_FN,
-    frameGateUrl,
     findBody,
     click,
     FILL_READBACK_FN,
@@ -42,7 +41,6 @@ beforeAll(async () => {
     ensureFocusLanded: typeof ensureFocusLanded;
     CLICK_FN: string;
     FILL_GUARD_FN: string;
-    frameGateUrl: typeof frameGateUrl;
     findBody: typeof findBody;
     click: typeof click;
     FILL_READBACK_FN: string;

@@ -163,9 +163,18 @@ function installChrome(point: Record<string, unknown>, loaders: string[] = ['L1'
         if (method === 'DOM.resolveNode') return { object: { objectId: 'el' } };
         if (method === 'Page.getFrameTree') {
           return {
-            frameTree: { frame: { loaderId: loaders[Math.min(frameTrees++, loaders.length - 1)] } },
+            frameTree: {
+              frame: {
+                id: 'top',
+                url: 'https://shop.example/list',
+                loaderId: loaders[Math.min(frameTrees++, loaders.length - 1)],
+              },
+            },
           };
         }
+        if (method === 'Page.getLayoutMetrics')
+          return { cssVisualViewport: { pageX: 0, pageY: 0, scale: 1 } };
+        if (method === 'DOM.getNodeForLocation') return { backendNodeId: 9, frameId: 'top' };
         if (method === 'DOM.describeNode') return { node: { backendNodeId: 555 } };
         if (method === 'Runtime.callFunctionOn') {
           // The BY_VALUE projection is the only call that returns the measured

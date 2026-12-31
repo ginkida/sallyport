@@ -8,7 +8,14 @@ import {
   domNodeIsPassword,
   focusedBackendNodeIds,
 } from './focus.js';
-import { ensureAllowed } from './gates.js';
+import { ensureFrameAllowed, focusIsOnPageItself } from './frame-gate.js';
+import { FRAME_OWNER_TAGS, type FrameTreeNode } from './frames.js';
+import {
+  awaitSettledTab,
+  ensureAllowed,
+  ensureDocumentAllowed,
+  ensureStillAllowed,
+} from './gates.js';
 import { parseObserve, runObserve } from './observe.js';
 import { parseWaitFor, runEmbeddedWait } from './poll.js';
 import { resolveTab } from './tabs.js';
@@ -107,7 +114,28 @@ async function dispatchKeys(
   const modKey = os === 'mac' ? MODIFIERS.cmd : MODIFIERS.ctrl;
   const segments = keysStr.trim().split(/\s+/);
   for (let s = 0; s < segments.length; s++) {
-    const seg = segments[s];
+    try {
+      await dispatchSegment(tabId, segments[s], s > 0, modKey, allowPassword, startedAt);
+    } catch (e) {
+      if (s === 0 || !(e instanceof BridgeError)) throw e;
+      throw new BridgeError(
+        e.code,
+        `${e.message} — stopped at key ${s + 1} of ${segments.length}: the ${s} before it ` +
+          'WERE sent, so do not repeat the whole sequence',
+      );
+    }
+  }
+}
+
+async function dispatchSegment(
+  tabId: number,
+  seg: string,
+  reprobe: boolean,
+  modKey: { bit: number; key: string; code: string; vkc: number },
+  allowPassword: boolean,
+  startedAt: number | undefined,
+): Promise<void> {
+  {
     // Re-assert the password gate before every character-typing segment (after
     // the first — the up-front probe covers that). Focus can move mid-sequence in
     // ways no key list captures: Tab's default action, Space/Enter ACTIVATING the
@@ -115,14 +143,26 @@ async function dispatchKeys(
     // So instead of enumerating focus-movers, we re-probe before depositing each
     // character — `<mover> secret` can never land the credential in a password
     // field the up-front probe never saw, and the throw fires force-redaction.
-    if (s > 0 && segmentTypesText(seg)) {
-      await ensureNotPasswordField(tabId, allowPassword, 'send_keys', startedAt);
+    // A segment that types nothing (Tab, Backspace, mod+v) is only held to the
+    // allowlist of the frame it goes to: tabbing PAST a password field is fine.
+    // For those the cheap question comes first — the full walk reads the whole
+    // page, and forty ArrowDowns on a long one would outlast the call.
+    if (reprobe) {
+      const passwordOk = allowPassword || !segmentTypesText(seg);
+      const onPage =
+        passwordOk &&
+        (await focusIsOnPageItself(tabId, startedAt, () => focusProbeTimedOut('send_keys')));
+      if (!onPage) await ensureNotPasswordField(tabId, passwordOk, 'send_keys', startedAt);
     }
+    // Every segment is its own input event, and the one before may have
+    // navigated the tab. AFTER the probe: a navigation holds that one back, so
+    // it may have been answered by the page the tab arrived at.
+    await ensureStillAllowed(tabId);
     const parts = seg
       .split('+')
       .map((p) => p.trim())
       .filter(Boolean);
-    if (parts.length === 0) continue;
+    if (parts.length === 0) return;
     let modBits = 0;
     const mods: { bit: number; key: string; code: string; vkc: number }[] = [];
     for (let i = 0; i < parts.length - 1; i++) {
@@ -178,6 +218,15 @@ async function dispatchKeys(
   }
 }
 
+function focusProbeTimedOut(tool: string): BridgeError {
+  return new BridgeError(
+    'focus_probe_failed',
+    `${tool}: the page did not answer the focus check in time (busy or hung), so the ` +
+      'focused field could not be verified and this input was not sent — retry once the page ' +
+      'responds, or use fill',
+  );
+}
+
 /** Mirror `fill`'s password-field gate for keystroke-level tools.
  *
  * `Input.insertText` and `Input.dispatchKeyEvent` go to whatever element is
@@ -185,6 +234,10 @@ async function dispatchKeys(
  * `click` (which has no password gate of its own — it doesn't type), focus
  * lands in the password field, and then `key_type` / `send_keys` would
  * happily type into it, bypassing `fill`'s `password_field` check.
+ *
+ * It also establishes which FRAME holds focus and holds that frame to the
+ * allowlist by its own address (frame-gate.ts) — also when the caller opted into
+ * password fields, and for keys that type nothing. Returns that address.
  *
  * This stays below the page-JS boundary: Page.getFrameTree enumerates every
  * document; Accessibility.getFullAXTree identifies each frame's focused node
@@ -200,11 +253,9 @@ export async function ensureFocusUsable(
   tabId: number,
   opts: { allowPassword: boolean; requireTypable: boolean; startedAt?: number },
   tool: string,
-): Promise<void> {
+): Promise<string> {
   const { allowPassword, requireTypable, startedAt } = opts;
-  // Nothing to establish: the caller opted into password fields and the tool
-  // does not need an editable target (send_keys drives global hotkeys too).
-  if (allowPassword && !requireTypable) return;
+  let reached = '';
   let sawTypable = false;
   // A holder rather than a `let`: the only assignment happens inside a nested
   // function, which control-flow analysis cannot see, so a plain binding would
@@ -219,29 +270,28 @@ export async function ensureFocusUsable(
   };
   // A BridgeError, so the frame loop below rethrows it instead of reading it as
   // "this frame lives in another target" and walking on.
-  const timedOut = (): BridgeError =>
-    new BridgeError(
-      'focus_probe_failed',
-      `${tool}: the page did not answer the focus check in time (busy or hung), so the ` +
-        'focused field could not be verified and nothing was typed — retry once the page ' +
-        'responds, or use fill',
-    );
+  const timedOut = (): BridgeError => focusProbeTimedOut(tool);
   const axTree = (send: () => Promise<{ nodes?: unknown }>): Promise<{ nodes?: unknown }> =>
     boundedProbe(send, startedAt, timedOut);
+  /** `innerFrames`: the frames behind the focused elements that hold one. */
+  type Inspected = { sawFocus: boolean; innerFrames: unknown[] };
   type TargetInfo = { targetId?: unknown; type?: unknown };
   let targetInfos: TargetInfo[] | null = null;
 
-  const inspectAxNodes = async (
-    nodes: unknown,
-    sessionId?: string,
-  ): Promise<{ sawFocus: boolean }> => {
+  const inspectAxNodes = async (nodes: unknown, sessionId?: string): Promise<Inspected> => {
     const backendIds = focusedBackendNodeIds(nodes);
     if (backendIds === null) return fail();
+    const innerFrames: unknown[] = [];
     for (const backendNodeId of backendIds) {
       const params = { backendNodeId, depth: 0 };
       const described = sessionId
         ? await cdpSession<{ node?: unknown }>(tabId, sessionId, 'DOM.describeNode', params)
         : await cdp<{ node?: unknown }>(tabId, 'DOM.describeNode', params);
+      const owner = described.node as { nodeName?: unknown; frameId?: unknown } | undefined;
+      if (FRAME_OWNER_TAGS.has(String(owner?.nodeName ?? '').toUpperCase())) {
+        // An <object>/<embed> showing an image holds no frame.
+        if (owner?.frameId !== undefined) innerFrames.push(owner.frameId);
+      }
       if (!allowPassword) {
         const password = domNodeIsPassword(described.node);
         if (password === null) return fail();
@@ -261,10 +311,10 @@ export async function ensureFocusUsable(
         if (typable) sawTypable = true;
       }
     }
-    return { sawFocus: backendIds.length > 0 };
+    return { sawFocus: backendIds.length > 0, innerFrames };
   };
 
-  const inspectOopif = async (frameId: string): Promise<{ sawFocus: boolean }> => {
+  const inspectOopif = async (frameId: string): Promise<Inspected> => {
     if (targetInfos === null) {
       const targets = await cdp<{ targetInfos?: unknown }>(tabId, 'Target.getTargets');
       if (!Array.isArray(targets.targetInfos)) return fail();
@@ -305,10 +355,11 @@ export async function ensureFocusUsable(
     const frameTree = await cdp<{ frameTree?: unknown }>(tabId, 'Page.getFrameTree');
     const frameIds = collectFrameIds(frameTree.frameTree);
     if (frameIds === null) return fail();
+    const tree = frameTree.frameTree as FrameTreeNode;
 
     let sawFocusedNode = false;
     for (const frameId of frameIds) {
-      let result: { sawFocus: boolean };
+      let result: Inspected;
       try {
         const ax = await axTree(() =>
           cdp<{ nodes?: unknown }>(tabId, 'Accessibility.getFullAXTree', { frameId }),
@@ -321,7 +372,18 @@ export async function ensureFocusUsable(
         // session instead of treating every OOPIF as an unusable page.
         result = await inspectOopif(frameId);
       }
-      if (result.sawFocus) sawFocusedNode = true;
+      if (!result.sawFocus) continue;
+      sawFocusedNode = true;
+      // The keys go to THIS document, whatever the tab's own url is (#3).
+      reached = await ensureFrameAllowed(tree, frameId, tool);
+      // …unless focus is on the element holding a frame (the page called
+      // `iframe.focus()`): then they go to the document INSIDE it. One of this
+      // process is in the tree and had its own turn in this loop; one of another
+      // process is not, and neither its address nor its field can be seen.
+      for (const inner of result.innerFrames) {
+        if (typeof inner !== 'string' || !frameIds.includes(inner)) return fail();
+        reached = await ensureFrameAllowed(tree, inner, tool);
+      }
     }
     if (!sawFocusedNode) fail();
     if (requireTypable && !sawTypable) {
@@ -347,9 +409,10 @@ export async function ensureFocusUsable(
           ' — click the field first, or use fill(selector, value), which focuses it for you',
       );
     }
+    return reached;
   } catch (error) {
     if (error instanceof BridgeError) throw error;
-    fail();
+    return fail();
   }
 }
 
@@ -361,8 +424,8 @@ export async function ensureNotPasswordField(
   allowPassword: boolean,
   tool: string,
   startedAt?: number,
-): Promise<void> {
-  await ensureFocusUsable(tabId, { allowPassword, requireTypable: false, startedAt }, tool);
+): Promise<string> {
+  return ensureFocusUsable(tabId, { allowPassword, requireTypable: false, startedAt }, tool);
 }
 
 export const keyType: Tool = async (args, ctx) => {
@@ -372,12 +435,15 @@ export const keyType: Tool = async (args, ctx) => {
   const observeSpec = parseObserve(args.observe, 'key_type');
   const tab = await resolveTab(args);
   await ensureAllowed(tab.url);
+  await awaitSettledTab(tab, ctx?.startedAt);
   await attach(tab.id!);
-  await ensureFocusUsable(
+  await ensureDocumentAllowed(tab.id!, ctx?.startedAt);
+  const frameUrl = await ensureFocusUsable(
     tab.id!,
     { allowPassword: args.allowPassword === true, requireTypable: true, startedAt: ctx?.startedAt },
     'key_type',
   );
+  const url = await ensureStillAllowed(tab.id!);
   await cdp(tab.id!, 'Input.insertText', { text });
   const wait = waitSpec
     ? await runEmbeddedWait(tab.id!, waitSpec, ctx?.startedAt, !!observeSpec)
@@ -385,7 +451,8 @@ export const keyType: Tool = async (args, ctx) => {
   const observed = observeSpec ? await runObserve(tab.id!, observeSpec, ctx?.startedAt) : null;
   return {
     tabId: tab.id,
-    url: tab.url,
+    url,
+    ...(frameUrl ? { frameUrl } : {}),
     data: {
       ok: true,
       length: text.length,
@@ -402,9 +469,16 @@ export const sendKeys: Tool = async (args, ctx) => {
   const observeSpec = parseObserve(args.observe, 'send_keys');
   const tab = await resolveTab(args);
   await ensureAllowed(tab.url);
+  await awaitSettledTab(tab, ctx?.startedAt);
   await attach(tab.id!);
   const allowPassword = args.allowPassword === true;
-  await ensureNotPasswordField(tab.id!, allowPassword, 'send_keys', ctx?.startedAt);
+  const url = await ensureDocumentAllowed(tab.id!, ctx?.startedAt);
+  const frameUrl = await ensureNotPasswordField(
+    tab.id!,
+    allowPassword,
+    'send_keys',
+    ctx?.startedAt,
+  );
   await dispatchKeys(tab.id!, keys, allowPassword, ctx?.startedAt);
   // `send_keys 'Enter'` IS the submit of most search/login flows, so it was the
   // one action tool guaranteed to be followed by a wait_for. Same shared engine
@@ -416,7 +490,8 @@ export const sendKeys: Tool = async (args, ctx) => {
   const observed = observeSpec ? await runObserve(tab.id!, observeSpec, ctx?.startedAt) : null;
   return {
     tabId: tab.id,
-    url: tab.url,
+    url,
+    ...(frameUrl ? { frameUrl } : {}),
     data: { ok: true, ...(wait ? { wait } : {}), ...(observed ? { observed } : {}) },
   };
 };

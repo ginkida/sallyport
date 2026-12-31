@@ -272,8 +272,9 @@ def record_opened_tabs(
 
     That is safe because of where the ids come from, not because of which tool
     reported them: the extension adopts a tab only when its OPENER is one of its
-    own agent tabs, and this call had already passed ``ensure_owns`` on that
-    opener before it ran. So the only ownership this can grant is of a tab
+    own agent tabs and a call on that opener was running or had just ended (a tab
+    the person opens from it stays theirs), and this call had already passed
+    ``ensure_owns`` on that opener before it ran. So the only ownership this can grant is of a tab
     spawned by a tab the client already owned. A malformed or empty list records
     nothing."""
     if client_id is None or not isinstance(result, dict):

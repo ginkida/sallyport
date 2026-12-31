@@ -35,6 +35,8 @@ let mcp;
 let broker;
 let diagnostics = '';
 let fixtureRequests = 0;
+/** Clicks that reached /counter's button. */
+let frameClicks = 0;
 const server = createServer((req, res) => {
   fixtureRequests++;
   if (req.url?.startsWith('/data')) {
@@ -123,6 +125,43 @@ const server = createServer((req, res) => {
       '<!doctype html><input id="card" oninput="if (this.value.length >= 16) document.getElementById(\'cvv\').focus()">' +
         '<input id="cvv" type="password" value="123">',
     );
+  } else if (req.url?.startsWith('/slow-a')) {
+    // A link to another site whose server takes its time: until it answers,
+    // the tab still carries THIS page's address.
+    const port = server.address().port;
+    res.writeHead(200, { 'Content-Type': 'text/html' });
+    res.end(
+      '<!doctype html><title>Slow A</title><p>A page</p>' +
+        `<a id="tob" href="http://localhost:${port}/slow-b">Go to slow B</a>`,
+    );
+  } else if (req.url?.startsWith('/slow-b')) {
+    setTimeout(() => {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end(
+        '<!doctype html><title>Slow B</title><p>B-SECRET</p><input id="f" autofocus>' +
+          '<script>document.addEventListener("keydown", () => { document.title = "typed"; });</script>',
+      );
+    }, 1500);
+  } else if (req.url?.startsWith('/framed')) {
+    // Scrolled, with the frame of another site (another process) away from the
+    // origin: the hit test works in document coordinates, input does not.
+    const port = server.address().port;
+    res.writeHead(200, { 'Content-Type': 'text/html' });
+    res.end(
+      '<!doctype html><title>Framed</title><body style="margin:0;height:3000px">' +
+        '<iframe style="position:absolute;left:100px;top:1000px;width:300px;height:200px;border:10px solid"' +
+        ` src="http://localhost:${port}/counter"></iframe><script>scrollTo(0, 900)</script>`,
+    );
+  } else if (req.url?.startsWith('/counter')) {
+    res.writeHead(200, { 'Content-Type': 'text/html' });
+    res.end(
+      '<!doctype html><body style="margin:0"><button style="width:300px;height:200px">0</button>' +
+        '<script>let n = 0; const b = document.querySelector("button");' +
+        'b.onclick = () => { b.textContent = String(++n); fetch("/clicked?" + n); };</script>',
+    );
+  } else if (req.url?.startsWith('/clicked')) {
+    frameClicks++;
+    res.writeHead(204).end();
   } else if (req.url?.startsWith('/xsite-a')) {
     // Invariant #7 across a navigation the PAGE starts: a link from this site
     // (127.0.0.1) to another (localhost) swaps the renderer process, and the
@@ -1316,8 +1355,89 @@ try {
     );
     assert.equal(card.applied, 'yes', JSON.stringify(card));
     console.log('PASS: MCP fill refuses to type through a frame into its password field');
-    // A ref must not cross a navigation the page started itself (#7).
     const bUrl = fixtureUrl.replace('127.0.0.1', 'localhost');
+    const auditRows = () =>
+      popupEval(
+        `chrome.storage.local.get(null).then((all) => Object.keys(all)
+          .filter((key) => key.startsWith('sallyport_audit_') && all[key])
+          .map((key) => all[key].entry))`,
+      );
+    // While a navigation is pending the tab still names the page it is leaving,
+    // and Chrome holds what is asked of it until the next page is there (#3).
+    // No tool may take a tab off a page the allowlist does not cover.
+    const toSlowA = async () => {
+      const url = fixtureUrl + '/slow-a';
+      await popupEval(`chrome.tabs.update(${tabId}, {url: ${JSON.stringify(url)}})`);
+      await until(async () => {
+        const tab = await popupEval(`chrome.tabs.get(${tabId})`);
+        return tab.url === url && tab.status === 'complete' && !tab.pendingUrl;
+      }, 'back on the allowlisted page');
+    };
+    const pending = async () => {
+      await toSlowA();
+      return value(
+        await callTool('click', {
+          selector: '#tob',
+          tabId,
+          observe: { snapshot: 'compact', text: true, maxChars: 500 },
+        }),
+      );
+    };
+    const observedB = await pending();
+    assert.deepEqual(observedB.observed, { skipped: 'domain_not_allowed' });
+    await popupEval(
+      `chrome.storage.local.set({sallyport_allowlist:[{pattern:${JSON.stringify(fixtureUrl + '/*')},allowEvaluate:true,addedAt:Date.now()}]})`,
+    );
+    for (const [name, args] of [
+      ['evaluate', { code: 'document.title = "ran"; document.body.innerText' }],
+      ['fetch_in_page', { url: '/clicked' }],
+      ['read_text', {}],
+      ['snapshot', {}],
+      ['get_state', { selector: '#f' }],
+      ['wait_for', { text: 'B-SECRET', timeoutMs: 5000 }],
+      ['key_type', { text: 'x' }],
+      ['screenshot', {}],
+    ]) {
+      await toSlowA();
+      value(await callTool('click', { selector: '#tob', tabId }));
+      const held = await callTool(name, { ...args, tabId });
+      assert.equal(held.isError, true, `${name}: ${JSON.stringify(held).slice(0, 300)}`);
+      assert.match(held.content[0].text, /domain_not_allowed/, name);
+      assert.ok(!JSON.stringify(held).includes('B-SECRET'), name);
+    }
+    assert.equal(frameClicks, 0, 'fetch_in_page ran on the page the tab was on its way to');
+    console.log('PASS: MCP calls held by a pending navigation do not run on the page it ends on');
+    // An input event is held to the allowlist of the FRAME it lands in (#3).
+    await toSlowA();
+    value(await callTool('navigate', { url: fixtureUrl + '/framed', tabId }));
+    await new Promise((r) => setTimeout(r, 800));
+    for (const name of ['mouse_click', 'hover']) {
+      const inFrame = await callTool(name, { x: 200, y: 200, tabId });
+      assert.equal(inFrame.isError, true, JSON.stringify(inFrame));
+      assert.match(inFrame.content[0].text, /domain_not_allowed.*localhost/s);
+    }
+    value(await callTool('mouse_click', { x: 50, y: 50, tabId })); // beside it
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(frameClicks, 0, 'a click reached a frame off the allowlist');
+    await popupEval(
+      `chrome.storage.local.set({sallyport_allowlist:[` +
+        `{pattern:${JSON.stringify(fixtureUrl + '/*')},allowEvaluate:false,addedAt:Date.now()},` +
+        `{pattern:${JSON.stringify(bUrl + '/*')},allowEvaluate:false,addedAt:Date.now()}]})`,
+    );
+    value(await callTool('mouse_click', { x: 200, y: 200, tabId }));
+    await until(() => frameClicks === 1, 'the click in an allowlisted frame');
+    assert.ok(
+      (await auditRows()).some(
+        (row) => row.tool === 'mouse_click' && row.ok && row.url === bUrl + '/counter',
+      ),
+      'the audit row names the page, not the frame that was clicked',
+    );
+    // Focus is in that frame now, where the password gate cannot look.
+    const keys = await callTool('send_keys', { keys: 'Enter', allowPassword: true, tabId });
+    assert.equal(keys.isError, true, JSON.stringify(keys));
+    assert.match(keys.content[0].text, /focus_probe_failed/);
+    console.log('PASS: MCP input is held to the allowlist of the frame it lands in');
+    // A ref must not cross a navigation the page started itself (#7).
     await popupEval(
       `chrome.storage.local.set({sallyport_allowlist:[` +
         `{pattern:${JSON.stringify(fixtureUrl + '/*')},allowEvaluate:false,addedAt:Date.now()},` +
@@ -1358,11 +1478,7 @@ try {
     const maxA = Math.max(...siteA.elements.map((e) => Number(e.ref.slice(2))));
     for (const e of siteB.elements) assert.ok(Number(e.ref.slice(2)) > maxA, e.ref);
     console.log('PASS: MCP refs from a page that navigated itself cross-site are refused');
-    const audit = await popupEval(
-      `chrome.storage.local.get(null).then((all) => Object.keys(all)
-        .filter((key) => key.startsWith('sallyport_audit_') && all[key])
-        .map((key) => all[key].entry))`,
-    );
+    const audit = await auditRows();
     assert.ok(audit.some((row) => row.tool === 'click' && row.ok));
     assert.ok(!JSON.stringify(audit).includes('do-not-record'));
     console.log(

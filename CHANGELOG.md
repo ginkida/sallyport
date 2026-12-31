@@ -6,6 +6,52 @@ uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+**Update the daemon and the extension together.** The handshake changed (below),
+so this is wire protocol 2: an old one of either does not connect to a new one of
+the other, and says so in the popup and in `doctor`.
+
+### Security
+
+- **A recorded handshake can no longer be replayed.** A local process listening
+  on the daemon's port while the daemon was down could keep the extension's
+  signed `hello` and present it to the daemon once it was back. Now the daemon
+  opens every connection with a fresh challenge the `hello` must answer, and the
+  extension obeys nothing until the daemon has answered a nonce of its own.
+- **A navigation in progress no longer slips a page past the allowlist.** Until
+  the next page arrives a tab still carries the address of the last one, and
+  Chrome holds what is asked of it and answers from the NEXT page. So a click on
+  a link to a site off the allowlist, followed by `read_text`, `evaluate`,
+  `fetch_in_page`, a wait or an `observe`, was checked against the old address
+  and ran on the new page. Tools now wait for the navigation to land (up to
+  10 s, then `page_navigating`), check that page, and check again after reading
+  (`page_changed` if it would not hold still). Results and the audit log name
+  the page that was actually read.
+- **Clicks and keys are held to the allowlist of the iframe they land in.** An
+  allowed page embedding another site (a payment form, an SSO widget) let
+  `mouse_click`, `hover`, `key_type` and `send_keys` act inside it. Such input
+  is now refused with `domain_not_allowed` unless the embedded site is allowed
+  too. So are frames with no checkable address (sandboxed ones, the PDF
+  viewer), also with `allowPassword`.
+- **A tab you open from an agent's tab stays yours.** Cmd/Ctrl+T or a Cmd-clicked
+  link there used to hand the new tab to the agent: listed, readable if its site
+  was allowed, and closed with the session. (A link you Cmd-click while the agent
+  acts on that very tab, or within 5 s after, still counts as opened by it.)
+- `doctor --kill-stale` and the clean-up at startup stop only processes that
+  really are a Sallyport daemon. Any orphaned process that merely mentioned the
+  name in its arguments (an editor, `tail` on its log) could be sent SIGTERM.
+
+### Fixed
+
+- A call whose time ran out while the page was busy no longer acts afterwards,
+  when its caller has already been told that it failed.
+- `send_keys` says how many keys were sent when it stops part-way, and
+  `key_type`/`send_keys` name the frame they typed into in the audit log.
+- A `waitFor` with both a selector and a text could be satisfied by two pages,
+  one for each, across a navigation.
+- A pidfile or status file holding valid JSON of the wrong shape no longer makes
+  the daemon fail while removing it.
+- Development dependencies with published advisories updated.
+
 ## [0.28.0] — 2026-12-22
 
 ### Changed

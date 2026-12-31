@@ -1,7 +1,7 @@
 import { attach, cdp } from './cdp.js';
 import { resolveSelectorOrRef } from './resolve.js';
 import { BridgeError } from './errors.js';
-import { ensureAllowed } from './gates.js';
+import { awaitSettledTab, ensureAllowed, ensureDocumentAllowed } from './gates.js';
 import { resolveTab } from './tabs.js';
 import type { Tool } from './types.js';
 import { validatePath } from './upload-path.js';
@@ -61,8 +61,10 @@ export const upload: Tool = async (args, ctx) => {
 
   const tab = await resolveTab(args);
   await ensureAllowed(tab.url);
+  await awaitSettledTab(tab, ctx?.startedAt);
   await attach(tab.id!);
   const objectId = await resolveSelectorOrRef(tab.id!, selector, 'upload', ctx?.startedAt);
+  const url = await ensureDocumentAllowed(tab.id!, ctx?.startedAt);
 
   // Confirm the target is actually <input type=file> before handing paths to
   // CDP. setFileInputFiles silently no-ops on a wrong element; a clear
@@ -108,7 +110,7 @@ export const upload: Tool = async (args, ctx) => {
 
   return {
     tabId: tab.id,
-    url: tab.url,
+    url,
     data: { ok: true, count: paths.length, files: paths, ...verdict },
   };
 };

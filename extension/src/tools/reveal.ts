@@ -2,7 +2,8 @@ import { collectInteractive } from './axtree.js';
 import { attach, cdp } from './cdp.js';
 import { resolveBackendNode, resolveSelectorOrRef } from './resolve.js';
 import { BridgeError } from './errors.js';
-import { ensureAllowed, ensureStillAllowed } from './gates.js';
+import { readDocument } from './document-gate.js';
+import { awaitSettledTab, ensureAllowed, ensureDocumentAllowed } from './gates.js';
 import { capMatches, matchElements, parsePredicate } from './match.js';
 import { getRef, isRef, refWatermark } from './refs.js';
 import {
@@ -60,6 +61,7 @@ async function revealWithin(
 
   const tab = await resolveTab(args);
   await ensureAllowed(tab.url);
+  await awaitSettledTab(tab, budget.startedAt);
   await attach(tab.id!);
 
   // PIN an @eN container before the loop starts.
@@ -108,10 +110,13 @@ async function revealWithin(
     // out of each snapshot — so a page that navigates mid-reveal would be read
     // and reported under an entry check made up to 30 s and forty scrolls ago
     // (invariant #3).
-    readUrl = await ensureStillAllowed(tab.id!);
     // Snapshot + match first, so step 0 catches an already-visible target and
     // the refs returned are from the final (matching) snapshot.
-    const { tree, source } = await buildSnapshotTree(tab.id!, mode, mark);
+    const read = await readDocument(tab.id!, budget.startedAt, () =>
+      buildSnapshotTree(tab.id!, mode, mark),
+    );
+    readUrl = read.url;
+    const { tree, source } = read.value;
     const matches = matchElements(collectInteractive(tree), pred);
     if (matches.length) {
       return {
@@ -152,6 +157,7 @@ async function revealWithin(
             budget.startedAt,
           )
         : await resolveSelectorOrRef(tab.id!, container, 'reveal', budget.startedAt);
+    await ensureDocumentAllowed(tab.id!, budget.startedAt);
     const scrollRes = await cdp<{
       result: {
         value?: { before: number; after: number; scrollHeight?: number; clientHeight?: number };

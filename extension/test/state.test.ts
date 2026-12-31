@@ -405,7 +405,7 @@ describe('get_state batching over CDP', () => {
     expect(sent.filter((c) => c.method === 'Runtime.callFunctionOn')).toHaveLength(1);
   });
 
-  it('asks the tab which document it shows ONCE per call, after every resolve', async () => {
+  it('asks the tab which document it shows ONCE for all refs, after every resolve', async () => {
     const sent = installChrome();
     await allowApp();
     const { newRef, clearRefsForTab } = await import('../src/tools/refs.js');
@@ -417,10 +417,11 @@ describe('get_state batching over CDP', () => {
     };
     expect(out.data.elements.every((e) => e.exists === true)).toBe(true);
     const methods = sent.map((c) => c.method);
-    expect(methods.filter((m) => m === 'Page.getFrameTree')).toHaveLength(1);
+    // Plus the pair around the whole read (document-gate.ts).
+    expect(methods.filter((m) => m === 'Page.getFrameTree')).toHaveLength(3);
     // AFTER the last resolve (a resolve that reached a new document is then
     // caught by the id read later), BEFORE the first probe reads anything.
-    const tree = methods.indexOf('Page.getFrameTree');
+    const tree = methods.indexOf('Page.getFrameTree', methods.indexOf('Page.getFrameTree') + 1);
     expect(tree).toBeGreaterThan(methods.lastIndexOf('DOM.resolveNode'));
     expect(tree).toBeLessThan(methods.indexOf('Runtime.callFunctionOn'));
   });

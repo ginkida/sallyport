@@ -42,11 +42,14 @@ everything. Sallyport changes the default in five places:
    freshness (rolling cache of 4096 nonces; the last 10 minutes of them are
    persisted, so replay protection survives service-worker eviction). A
    cross-language test pin in pytest + vitest guarantees the canonical-JSON
-   and MAC bytes stay byte-for-byte compatible.
+   and MAC bytes stay byte-for-byte compatible. Each new connection opens with
+   a fresh challenge from both sides, so a recorded handshake is worth nothing.
 2. **Domain allowlist enforced in the extension.** Tools refuse to run on any
    URL whose host isn't in `chrome.storage.local.sallyport_allowlist`. Patterns
    are `example.com`, `*.example.com`, or `https://x.com/path/*`. Bare `*` is
-   rejected by the validator.
+   rejected by the validator. The check holds for the page that actually answers
+   (a tab in the middle of a navigation is waited for and checked again) and,
+   for clicks and keys, for the iframe they would land in.
 3. **`evaluate` is opt-in per domain.** Even on an allow-listed domain,
    arbitrary JS is refused unless that entry has `allowEvaluate: true`. Other
    tools (`click`, `fill`, `read_text`, …) use structured CDP calls only.
@@ -583,5 +586,12 @@ agreement. If you change the canonicalisation rules, regenerate via
 `python3 fixtures/generate.py` and update both implementations in the
 same commit.
 
-There is no version negotiation — both sides expect `v: 1`. Bump it on
+The daemon speaks first, with the one unsigned frame there is:
+`{ v, type: "challenge", nonce }`. The extension's signed `hello` answers it
+(`body.challenge`) and carries its own `body.clientNonce`; the daemon's signed
+`hello_ack` echoes that back. Until each side has seen its own nonce answered,
+the connection counts for nothing. Daemon and extension from before this
+handshake do not pair with newer ones: update both together.
+
+There is no version negotiation — both sides expect `v: 2`. Bump it on
 breaking changes and update both vector tests in the same commit.

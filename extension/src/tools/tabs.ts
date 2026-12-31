@@ -27,6 +27,8 @@ import {
   filterTabsToOwned,
   getEpoch,
   isBrokerMode,
+  beginAction,
+  endAction,
   mintEpoch,
 } from './ownership.js';
 import { persistEpochs, reapAgentTabs } from './ownership-store.js';
@@ -39,7 +41,7 @@ import {
   type Disarmed,
 } from './quiet-leave.js';
 import { createAgentTab } from './agent-window.js';
-import type { Tool } from './types.js';
+import type { Tool, ToolContext, ToolResult } from './types.js';
 
 /** Open a fresh tab loading `url`. In broker mode it goes into the calling
  * session's dedicated, non-focused agent window (no focus theft, kept out of
@@ -247,6 +249,24 @@ export function isBlankTarget(url: string | undefined): boolean {
 }
 
 export const navigate: Tool = async (args, ctx) => {
+  // A tab this call creates is not in its arguments, so `runTool` cannot
+  // bracket the action on it: a popup of the loading page is this call's.
+  let created: number | undefined;
+  try {
+    return await navigateTab(args, ctx, (tabId) => {
+      created = tabId;
+      beginAction(tabId);
+    });
+  } finally {
+    if (created !== undefined) endAction(created);
+  }
+};
+
+async function navigateTab(
+  args: Record<string, unknown>,
+  ctx: ToolContext | undefined,
+  onCreated: (tabId: number) => void,
+): Promise<ToolResult> {
   const url = String(args.url || '');
   if (!url) throw new BridgeError('bad_args', 'navigate: url required');
   try {
@@ -343,7 +363,10 @@ export const navigate: Tool = async (args, ctx) => {
   let epoch: string | undefined;
   if (isBrokerMode()) {
     epoch = created ? mintEpoch(tab.id!, ctx?.client) : getEpoch(tab.id!);
-    if (created) await persistEpochs();
+    if (created) {
+      onCreated(tab.id!);
+      await persistEpochs();
+    }
   }
   let loaded = true;
   let match: LoadMatch | null = null;
@@ -445,7 +468,7 @@ export const navigate: Tool = async (args, ctx) => {
       ...(observed ? { observed } : {}),
     },
   };
-};
+}
 
 export const closeTab: Tool = async (args) => {
   const tabId = typeof args.tabId === 'number' ? args.tabId : null;

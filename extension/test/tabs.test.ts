@@ -22,6 +22,7 @@ import {
 } from '../src/tools/tabs.js';
 import { setAllowlist, setSettings } from '../src/storage.js';
 import {
+  adoptOpenedTab,
   agentTabIds,
   clearAllEpochs,
   getEpoch,
@@ -587,6 +588,32 @@ describe('navigate/reload — attach is BEST-EFFORT (a debugger conflict must no
     // mintEpoch/persistEpochs run — otherwise the created tab is orphaned
     // (open, but unowned on both extension and daemon sides).
     expect(result.data.epoch).toBeTruthy();
+  });
+
+  it('broker mode: a popup the new tab opens late in its load is adopted', async () => {
+    setBrokerMode(true);
+    installChromeMock({ active: { id: 3, url: 'https://allowed.example/old' } });
+    await setAllowlist([{ pattern: 'allowed.example', allowEvaluate: false, addedAt: 0 }]);
+    const { tabs } = (
+      globalThis as unknown as {
+        chrome: { tabs: { get: (id: number, cb?: (t?: unknown) => void) => unknown } };
+      }
+    ).chrome;
+    const realGet = tabs.get;
+    const later = Date.now() + 6_000;
+    let adopted = false;
+    let opener = 0;
+    tabs.get = (id, cb) => {
+      if (getEpoch(id) !== undefined && !adopted) {
+        opener = id;
+        adopted = adoptOpenedTab(99, id, 'https://sso.example/', later);
+      }
+      return realGet(id, cb);
+    };
+    await navigate({ url: ALLOW, newTab: true });
+    expect(adopted).toBe(true);
+    // The call is over: what opens long after it is not its doing.
+    expect(adoptOpenedTab(100, opener, 'https://sso.example/', Date.now() + 6_000)).toBe(false);
   });
 
   it('broker mode: a new tab whose load outlives the watchdog is handed back owned, not orphaned', async () => {

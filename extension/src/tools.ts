@@ -8,9 +8,11 @@
 import { appendAudit, getSettings, redactAuditArgs, type AuditEntry } from './storage.js';
 import { BridgeError } from './tools/errors.js';
 import {
+  beginAction,
   CLIENT_LABEL_ARG,
   confirmEpoch,
   EXPECTED_EPOCH_ARG,
+  endAction,
   stripBrokerArgs,
   takeAdoptedTabs,
   touchTab,
@@ -78,6 +80,22 @@ const tools: Record<string, Tool> = {
 
 export const TOOL_NAMES = Object.keys(tools);
 
+/** Calls that only look, so a tab that opens meanwhile is not their doing
+ * (`adoptOpenedTab`). A tool missing here counts as one that acts. */
+const READ_ONLY = new Set([
+  'list_tabs',
+  'snapshot',
+  'read_text',
+  'get_state',
+  'console_tail',
+  'network_tail',
+  'screenshot',
+  'print_to_pdf',
+  'wait_for',
+  'settle',
+  'find',
+]);
+
 /** Tools the DAEMON calls on its own initiative, never an agent. Kept out of
  * `tools` (and therefore out of `TOOL_NAMES` and the MCP catalogue) so the
  * advertised surface stays exactly what an agent may ask for. */
@@ -116,14 +134,17 @@ export async function runTool(name: string, args: Record<string, unknown>): Prom
   // serialisation that used to make it roughly chronological per session
   // removes even that weak proxy.
   if (client !== undefined) audit.client = client;
+  const actsOn =
+    typeof callArgs.tabId === 'number' && !READ_ONLY.has(name) ? callArgs.tabId : undefined;
   if (typeof callArgs.tabId === 'number') {
     audit.tabId = callArgs.tabId;
     // Keep the reaper's LRU honest: a call that names a tab counts as using it
     // even if the call goes on to fail, and a tool that only READS (snapshot,
     // read_text) is as much "in use" as one that acts. No-op off broker mode,
-    // where nothing is owned.
+    // where nothing is owned. Again in the `finally`.
     touchTab(callArgs.tabId);
   }
+  if (actsOn !== undefined) beginAction(actsOn);
 
   try {
     if (expectedEpoch !== undefined && typeof callArgs.tabId === 'number') {
@@ -155,7 +176,8 @@ export async function runTool(name: string, args: Record<string, unknown>): Prom
     if (openedTabs.length && result.data && typeof result.data === 'object') {
       (result.data as Record<string, unknown>).openedTabs = openedTabs;
     }
-    if (result.url !== undefined) audit.url = result.url;
+    const auditUrl = result.frameUrl ?? result.url;
+    if (auditUrl !== undefined) audit.url = auditUrl;
     // Every id in this result must be covered by a persisted mark before it
     // leaves the extension (see `ref-store.ts`). One small write when a call
     // minted ids past the last mark; a no-op otherwise.
@@ -177,7 +199,9 @@ export async function runTool(name: string, args: Record<string, unknown>): Prom
     // `no_editable_focus` (the focused node holds no text), `focus_moved` (the
     // insert was aimed elsewhere and stopped), `wrong_element` (fill on a frame
     // that is not an editor): each fires precisely where the text could have
-    // been heading for a field nobody vetted. Only typing tools have a value to
+    // been heading for a field nobody vetted. So do `domain_not_allowed` (focus
+    // is in a frame off the allowlist, or the page left it mid-call) and
+    // `page_navigating` (the page never said what has focus). Only typing tools have a value to
     // redact, so the extra codes change nothing for the others.
     if (
       e instanceof BridgeError &&
@@ -186,7 +210,9 @@ export async function runTool(name: string, args: Record<string, unknown>): Prom
         e.code === 'not_focusable' ||
         e.code === 'no_editable_focus' ||
         e.code === 'focus_moved' ||
-        e.code === 'wrong_element')
+        e.code === 'wrong_element' ||
+        e.code === 'domain_not_allowed' ||
+        e.code === 'page_navigating')
     ) {
       audit.args = redactAuditArgs(name, callArgs, { force: true });
     }
@@ -196,5 +222,8 @@ export async function runTool(name: string, args: Record<string, unknown>): Prom
     await persistRefMarks();
     await appendAudit(audit);
     throw e;
+  } finally {
+    if (actsOn !== undefined) endAction(actsOn);
+    if (typeof callArgs.tabId === 'number') touchTab(callArgs.tabId);
   }
 }

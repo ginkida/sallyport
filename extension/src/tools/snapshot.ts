@@ -12,9 +12,10 @@ import { pageFrameOrigins } from './frames.js';
 import { mintLoaderId, resolveSelectorOrRef } from './resolve.js';
 import { collectDomTree, type DomTreeNode, type DomTreeResult } from './domtree.js';
 import { BridgeError } from './errors.js';
-import { ensureAllowed } from './gates.js';
-import { newRef, refWatermark, resetRefsForTab } from './refs.js';
-import { resolveTab } from './tab-resolve.js';
+import { awaitSettledTab, ensureAllowed } from './gates.js';
+import { isRef, newRef, refWatermark, resetRefsForTab } from './refs.js';
+import { getTabOrGone, resolveTab } from './tab-resolve.js';
+import { readDocument } from './document-gate.js';
 import type { Tool } from './types.js';
 
 // The serialised `collectDomTree` (domtree.ts) applied to the page document
@@ -278,52 +279,73 @@ export const snapshot: Tool = async (args, ctx) => {
   }
   const tab = await resolveTab(args);
   await ensureAllowed(tab.url);
+  await awaitSettledTab(tab, ctx?.startedAt);
   await attach(tab.id!);
 
-  // Scoped snapshot: walk just the selected subtree. Resolve the scope
-  // BEFORE resetting refs — the selector may itself be an @eN from the
-  // previous snapshot (the resolved objectId stays valid past the reset).
-  if (scope) {
-    // Document stamp first — before the scope is even resolved (see
-    // buildSnapshotTree for why "before" is the safe side).
-    const loaderId = await mintLoaderId(tab.id!);
-    const rootObjectId = await resolveSelectorOrRef(tab.id!, scope, 'snapshot', ctx?.startedAt);
-    resetRefsForTab(tab.id!);
-    const dom = await domSnapshot(tab.id!, loaderId, rootObjectId);
-    const shaped = shapeSnapshot(dom.tree, compact);
-    const frames = await pageFrameOrigins(tab.id!);
-    return {
-      tabId: tab.id,
-      url: tab.url,
-      data: {
-        url: tab.url,
-        title: tab.title,
-        source: 'dom' as const,
-        scope,
-        ...shaped.payload,
-        ...(frames.length ? { frames } : {}),
-        ...(dom.truncated || shaped.truncated ? { truncated: true } : {}),
-      },
-    };
-  }
+  // Everything the answer is made of, title included, comes out of ONE document
+  // the allowlist covers (document-gate.ts).
+  const pinned: PinnedScope = {};
+  const { value, url } = await readDocument(tab.id!, ctx?.startedAt, async () => {
+    const page = scope
+      ? await scopedSnapshot(tab.id!, scope, compact, ctx?.startedAt, pinned)
+      : await pageSnapshot(tab.id!, mode, compact);
+    return { title: (await getTabOrGone(tab.id!)).title, ...page };
+  });
+  return { tabId: tab.id, url, data: { url, ...value } };
+};
 
-  const { tree, source, truncated } = await buildSnapshotTree(tab.id!, mode);
+/** What an @eN scope resolved to, for a read that starts over: the first attempt
+ * has wiped the ref by then. */
+type PinnedScope = { objectId?: string; loaderId?: string | null };
+
+/** Walk just the selected subtree. Resolve the scope BEFORE resetting refs —
+ * the selector may itself be an @eN from the previous snapshot (the resolved
+ * objectId stays valid past the reset). */
+async function scopedSnapshot(
+  tabId: number,
+  scope: string,
+  compact: boolean,
+  startedAt: number | undefined,
+  pinned: PinnedScope,
+): Promise<Record<string, unknown>> {
+  // Document stamp first — before the scope is even resolved (see
+  // buildSnapshotTree for why "before" is the safe side).
+  const loaderId = await mintLoaderId(tabId);
+  const samePage = pinned.loaderId === loaderId || pinned.loaderId === null || loaderId === null;
+  const rootObjectId =
+    pinned.objectId !== undefined && samePage
+      ? pinned.objectId
+      : await resolveSelectorOrRef(tabId, scope, 'snapshot', startedAt);
+  if (isRef(scope)) Object.assign(pinned, { objectId: rootObjectId, loaderId });
+  resetRefsForTab(tabId);
+  const dom = await domSnapshot(tabId, loaderId, rootObjectId);
+  const shaped = shapeSnapshot(dom.tree, compact);
+  const frames = await pageFrameOrigins(tabId);
+  return {
+    source: 'dom' as const,
+    scope,
+    ...shaped.payload,
+    ...(frames.length ? { frames } : {}),
+    ...(dom.truncated || shaped.truncated ? { truncated: true } : {}),
+  };
+}
+
+async function pageSnapshot(
+  tabId: number,
+  mode: 'auto' | 'a11y' | 'dom',
+  compact: boolean,
+): Promise<Record<string, unknown>> {
+  const { tree, source, truncated } = await buildSnapshotTree(tabId, mode);
   const shaped = shapeSnapshot(tree, compact);
   // What this snapshot CANNOT see. A frame's document is a separate one (a
   // separate process, cross-origin), so neither walk descends into it — and
   // without saying so, a page whose real content is framed reads as an empty
   // shell for no stated reason.
-  const frames = await pageFrameOrigins(tab.id!);
+  const frames = await pageFrameOrigins(tabId);
   return {
-    tabId: tab.id,
-    url: tab.url,
-    data: {
-      url: tab.url,
-      title: tab.title,
-      source,
-      ...shaped.payload,
-      ...(frames.length ? { frames } : {}),
-      ...(truncated || shaped.truncated ? { truncated: true } : {}),
-    },
+    source,
+    ...shaped.payload,
+    ...(frames.length ? { frames } : {}),
+    ...(truncated || shaped.truncated ? { truncated: true } : {}),
   };
-};
+}

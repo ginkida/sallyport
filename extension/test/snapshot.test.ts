@@ -81,7 +81,8 @@ function installChrome(
         if (method === 'Runtime.evaluate') return { result: { objectId: 'probe' } };
         if (method === 'Runtime.callFunctionOn') {
           const fn = String(params?.functionDeclaration ?? '');
-          if (fn.includes('this.tree')) return { result: { value: { tree, truncated: false } } };
+          if (fn.includes('this.tree'))
+            return { result: { value: { tree: structuredClone(tree), truncated: false } } };
           if (fn.includes('this.els')) return { result: { objectId: 'els' } };
           return { result: { value: {} } };
         }
@@ -242,15 +243,32 @@ describe('document stamp on minted refs', () => {
       frameTree: { frame: { url: 'https://app.example.com/', loaderId: reads++ ? 'L2' : 'L1' } },
     }));
     await ready();
-    const out = (await snapshot({ mode: 'dom', compact: true, tabId: TAB }, undefined)) as {
-      data: { elements: Array<{ ref: string }> };
-    };
+    const { buildSnapshotTree } = await import('../src/tools/snapshot.js');
+    const { collectInteractive } = await import('../src/tools/axtree.js');
+    const elements = collectInteractive((await buildSnapshotTree(TAB, 'dom')).tree);
+    expect(elements).toHaveLength(5);
     const firstTree = methods.indexOf('Page.getFrameTree');
     expect(firstTree).toBeGreaterThanOrEqual(0);
     expect(firstTree).toBeLessThan(methods.indexOf('Runtime.evaluate'));
     expect(firstTree).toBeLessThan(methods.indexOf('DOM.describeNode'));
     // The conservative side: the PRE-walk document, never the post-walk one.
-    for (const e of out.data.elements) expect(getRef(TAB, e.ref)?.loaderId).toBe('L1');
+    for (const e of elements) expect(getRef(TAB, e.ref!)?.loaderId).toBe('L1');
+  });
+
+  it('walks again when the page changed under the walk', async () => {
+    let reads = 0;
+    const { methods } = installChrome(5, () => ({
+      frameTree: {
+        frame: { url: 'https://app.example.com/', loaderId: reads++ < 2 ? 'L1' : 'L2' },
+      },
+    }));
+    await ready();
+    const out = (await snapshot({ mode: 'dom', compact: true, tabId: TAB }, undefined)) as {
+      data: { elements: Array<{ ref: string }> };
+    };
+    expect(methods.filter((m) => m === 'Runtime.evaluate')).toHaveLength(2);
+    expect(out.data.elements).toHaveLength(5);
+    for (const e of out.data.elements) expect(getRef(TAB, e.ref)?.loaderId).toBe('L2');
   });
 
   it('reads it before the a11y walk too', async () => {

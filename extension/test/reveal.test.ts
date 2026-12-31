@@ -205,11 +205,15 @@ describe('reveal with an @eN container', () => {
   });
 
   it('refuses the pinned container once the page navigated mid-reveal, before scrolling a node of the new page', async () => {
-    // Per pass: one frame-tree read stamps the pass's snapshot, one checks the
-    // container's resolve. The document changes on the SECOND pass's check —
+    // Per pass: the snapshot is stamped by one frame-tree read between the two
+    // that prove it came from one document, and one more checks the container's
+    // resolve. The document changes on the SECOND pass's check —
     // after a cross-process navigation the old backendNodeId still resolves
     // (the mock answers resolveNode happily), to a node of the NEW document.
-    const sent = installChrome({ foundAtStep: 99, loaders: [LOADER, LOADER, LOADER, 'L2'] });
+    const sent = installChrome({
+      foundAtStep: 99,
+      loaders: [...Array<string>(7).fill(LOADER), 'L2'],
+    });
     await allowChat();
     const container = '@' + newRef(TAB, CONTAINER_BACKEND_ID, 'list', 'messages', LOADER);
 

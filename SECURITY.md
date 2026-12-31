@@ -26,9 +26,14 @@ Concretely we try to defend against:
    `Origin` headers are refused at connect time — so an unauthenticated
    peer (including a malicious web page opening a cross-origin WebSocket
    to `127.0.0.1`) can neither hold the slot to deny service to the real
-   extension nor probe whether an extension is attached.
+   extension nor probe whether an extension is attached. Nor can a process
+   that listened on the daemon's port while the daemon was down use what the
+   extension said to it: the handshake answers a nonce of the connection it is
+   made on, in both directions (its limit: "A live relay of the handshake"
+   below).
 2. **An agent over-reaching its scope** — the per-domain allowlist gates
-   every DOM tool, the per-domain `evaluate` flag gates arbitrary JS, the
+   every DOM tool — by the address of the page that actually answers, and
+   for clicks and keys also of the frame they land in — the per-domain `evaluate` flag gates arbitrary JS, the
    per-tool `password_field` / `unsafe_path` / `wrong_element` checks
    gate the most damaging actions, and `close_tab` won't close a
    non-allowlisted tab — unless it is one the calling session created
@@ -41,7 +46,9 @@ Concretely we try to defend against:
    tolerance), and a one-time nonce (4096-entry rolling cache). The extension
    serialises verification and persists its receive cache in
    `chrome.storage.session`, tagged to the pairing secret, so concurrent
-   duplicates and normal MV3 worker eviction cannot reopen the window.
+   duplicates and normal MV3 worker eviction cannot reopen the window. The
+   daemon's cache is per process and starts empty, so there it is the
+   per-connection challenge that makes a recorded `hello` useless.
 
 We do **not** try to defend against:
 
@@ -62,8 +69,10 @@ the "Tools" table for per-tool notes. Quick reference:
 | Concern | Mechanism | Where |
 |---|---|---|
 | Daemon ↔ extension authenticity | HMAC-SHA256, ts±30 s, 4096-nonce cache (the extension persists the last 10 minutes of it for a restarted worker) | `daemon/.../protocol.py`, `extension/src/crypto.ts` |
+| Handshake freshness | The daemon greets each connection with a random challenge; `hello` must answer it and carries the extension's own nonce, which `hello_ack` must echo. No slot, and no tool call obeyed, before that | `daemon/.../bridge.py`, `extension/src/bridge-connection.ts` |
 | Network exposure | Loopback-only bind (`refuse_non_loopback`) | `daemon/.../__main__.py` |
-| Domain scope | Allowlist enforced before every DOM tool | `extension/src/allowlist.ts`, `extension/src/tools/gates.ts` |
+| Domain scope | Allowlist enforced before every DOM tool. A pending navigation is waited out first and the page it ends on is what gets checked; a read is checked again after it, by address and by document, and thrown away if the page changed under it | `extension/src/allowlist.ts`, `extension/src/tools/gates.ts`, `document-gate.ts` |
+| Frames of other sites | `mouse_click`/`hover` ask the browser which frame is at the point (through out-of-process ones), `key_type`/`send_keys` which frame holds focus; that frame's own address must be on the allowlist, and one that cannot be established is refused | `extension/src/tools/frame-gate.ts`, `keyboard.ts` |
 | Arbitrary JS | Per-domain `allowEvaluate` opt-in; fixed-literal probes (`fetch_in_page` body, `snapshot`'s DOM-fallback walker, `mouse_click`'s aiming probes — coordinates travel as structured `callFunctionOn` arguments, not interpolation; `set_viewport`'s viewport read-back; `screenshot`'s one-word `window.devicePixelRatio` read, used only to RAISE a browser-owned size bound, never to lower it; the one argument-less function an agent's own tab runs before it navigates, which stops its `beforeunload` handlers from cancelling the leave) interpolate no agent input and need only the allowlist | `extension/src/tools/gates.ts:ensureEvaluateAllowed`; `fetch.ts`, `domtree.ts`, `aim.ts`, `viewport.ts`, `screenshot.ts`, `quiet-leave.ts`. `print_to_pdf` runs NO page JS at all — structured CDP only |
 | Password input | `fill` reads `type` via browser DOM, then binds the write to its target: after `focus()` the browser's AX tree must show focus inside the target's subtree (through closed shadow roots, never into a frame), and an isolated-world guard cancels the insert at `beforeinput`/`textInput` if the focus chain has left the field (limits below); a frame is refused unless its whole document is an editor on an allowlisted origin; `key_type`/`send_keys` enumerate frames (temporary flat child sessions for OOPIFs), locate focused AX nodes through closed shadow DOM, then inspect browser-owned DOM attributes | `extension/src/tools/dom.ts`, `focus.ts`, `keyboard.ts` |
 | Element refs (`@eN`) | Per-tab map; ids are monotonic per tab and restart at `e1` only when the tab closes (a detach, navigation or re-snapshot wipes the map but keeps counting; an extension worker restart or reload resumes from the exact high-water mark — the highest id handed out — persisted in `chrome.storage.local` before any id it covers is handed out, so a restart re-issues no id and skips none), so a held ref MISSES instead of re-binding. Best-effort at that one seam: if storage refuses, a restarted worker counts from `e1` again. A refusal is never sticky — a refused load is retried by the next call, a refused write re-arms so the next call writes again, and a worker that has not managed to load writes nothing rather than replace the stored marks of tabs it never touched. Each ref is stamped with the main-frame loader id of the document it was minted in and refused as `bad_ref` once the tab shows another document — after a navigation the PAGE starts into a new renderer process, an old backendNodeId resolves to a live node of the new page | `extension/src/tools/refs.ts`, `ref-store.ts`, `resolve.ts:refDocumentState` |
@@ -162,7 +171,42 @@ within the allowlist. The extension layer (epoch confirm, owner-scoped
 `list_tabs`) is defence-in-depth; the daemon gate is authoritative. If the broker
 process itself is compromised, all partitions fall at once.
 
+**A tab the page opens belongs to the session, a tab the person opens does not.**
+A `target="_blank"` link or `window.open` in an agent tab is adopted for that
+tab's session. Chrome names the same opener for Cmd/Ctrl+T and for a link the
+person Cmd-clicks there, so a tab is adopted only while a call that ACTS on the
+opener (not one that reads) is running or within 5 s of one, and never when it
+starts on a browser page. What is left: a link the person Cmd-clicks in an agent
+tab in that same time becomes the agent's (still under the allowlist), and is
+closed with its session.
+
 ## Known limitations
+
+### A live relay of the handshake
+
+The challenge stops a RECORDED handshake, not one relayed as it happens. A local
+process that holds the daemon's port when the extension reconnects can, within
+the handshake deadline, open its own connection to a daemon on another port or
+one that starts just then, pass the challenge one way and the signed answer the
+other, and sit in between. It cannot forge or change a frame (every one is
+signed), but it reads them: frames are authenticated, not encrypted. Closing
+that takes encryption bound to the shared secret, which is a different protocol.
+
+### Between the last check and the input
+
+`Input.*` events carry no document: they go to whatever the tab shows when they
+arrive. The address and the frame are checked immediately before each click and
+key, one browser round-trip earlier; a page or frame that swaps itself in that
+instant gets the event. Reads have no such gap, because they are checked after
+as well.
+
+### Typing into a frame of another site
+
+A frame that runs in its own process cannot be looked into (Chrome does not
+offer its target list to an extension), so `key_type`/`send_keys` refuse it with
+`focus_probe_failed` or `domain_not_allowed` even when its site is on the
+allowlist. The same goes for sandboxed frames without an origin and for Chrome's
+PDF viewer: they have no address to check.
 
 ### The persisted replay cache covers 10 minutes
 
@@ -556,13 +600,17 @@ never reach a gate, and it doesn't. Ownership keys on the server-minted
 The "Adding a new tool" section in the README has the mechanical steps.
 For *security-relevant* additions, also check:
 
-1. **Does the tool touch the page?** Add `await ensureAllowed(tab.url)`
-   before any CDP call. `list_tabs` is the only exception (listing is
+1. **Does the tool touch the page?** Go through `ensureDocumentAllowed(tabId)`
+   before any CDP call, not `ensureAllowed(tab.url)`: during a navigation
+   `tab.url` still names the page being left, while Chrome holds the command
+   and answers it from the next one. A read goes through `readDocument`
+   (`document-gate.ts`), which checks again afterwards. `list_tabs` is the only exception (listing is
    metadata, not action — already documented).
-2. **Does it run arbitrary user-supplied JS?** Use
-   `ensureEvaluateAllowed` instead of `ensureAllowed`. If the JS body
-   is fixed and only args are JSON-interpolated (like `fetch_in_page`),
-   `ensureAllowed` is enough.
+2. **Does it run arbitrary user-supplied JS?** Pass
+   `ensureEvaluateAllowed` as the check, and run it through
+   `evaluateInDocument`, which refuses to start on another document. If the
+   JS body is fixed and only args are JSON-interpolated (like
+   `fetch_in_page`), the plain allowlist check is enough.
 3. **Does it touch the filesystem from the daemon?** Use
    `_resolve_dir()` and validate against it — the same sandbox shape as
    `save_to_file` and `upload`'s validator.
@@ -570,7 +618,8 @@ For *security-relevant* additions, also check:
    `PRE_CALL_VALIDATORS` (`local_tools.py`) that checks paths against
    `_resolve_dir()` with `Path.resolve()` to defeat symlinks.
 5. **Does it accept focus-routed input** (keyboard/clipboard)? Mirror
-   the `password_field` probe pattern from `keyboard.ts`.
+   the `password_field` probe pattern from `keyboard.ts`, frame check
+   included. A new kind of pointer input calls `ensurePointAllowed`.
 6. **Does it produce binary blobs as output?** Truncated in audit
    automatically via `truncateAuditValue`; safe.
 7. **Does it subscribe to CDP events** (`chrome.debugger.onEvent`, e.g.

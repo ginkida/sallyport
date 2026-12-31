@@ -1,6 +1,13 @@
 /** Every tool returns this shape. `tabId` and `url` are picked up by
  * `runTool` for the audit log; `data` is what the daemon sees. */
-export type ToolResult = { tabId?: number; url?: string; data: unknown };
+export type ToolResult = {
+  tabId?: number;
+  url?: string;
+  /** The document an input event actually reached, when it can be a frame
+   * inside the page: the audit row names it instead of the tab's url. */
+  frameUrl?: string;
+  data: unknown;
+};
 
 /** Per-call context the registry supplies alongside the agent's arguments.
  *

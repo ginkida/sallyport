@@ -159,7 +159,7 @@ export function agentTabRecord(tabId: number): AgentTabInfo | undefined {
  * listed it and the reaper never counted it. The agent was stuck looking at a
  * page it could not name, and the human got a tab nothing tracked.
  *
- * A tab spawned BY a tab you own is yours: the call that spawned it had already
+ * A tab a call spawned from a tab you own is yours: that call had already
  * passed `ensure_owns` on the opener. So it is adopted here and reported in the
  * result, which is the same route `navigate`'s own create takes to the daemon's
  * registry — nothing new is trusted. */
@@ -170,13 +170,53 @@ const adoptedByOpener = new Map<number, Array<{ tabId: number; epoch: string }>>
  * and the popup's sweep still sees them (they hold an epoch). */
 const MAX_PENDING_ADOPTIONS = 20;
 
+/** How long after a call on it ended a tab's page may still open one on that
+ * call's account: how long a click lets a page do so (Chrome's transient user
+ * activation). */
+const OPENED_BY_CALL_MS = 5_000;
+
+/** Calls that may make a page open a tab: how many run on a tab now, and when
+ * the last one ended. */
+const actionsUnderWay = new Map<number, number>();
+const lastAction = new Map<number, number>();
+
+/** Bracket a tool call that may make the page of `tabId` open a tab —
+ * `adoptOpenedTab` asks whether one is going on. Not for calls that only read:
+ * a tab that opens during one of those was opened by somebody else. */
+export function beginAction(tabId: number): void {
+  actionsUnderWay.set(tabId, (actionsUnderWay.get(tabId) ?? 0) + 1);
+}
+
+export function endAction(tabId: number, now: number = Date.now()): void {
+  const left = (actionsUnderWay.get(tabId) ?? 1) - 1;
+  if (left > 0) actionsUnderWay.set(tabId, left);
+  else actionsUnderWay.delete(tabId);
+  if (epochByTab.has(tabId)) lastAction.set(tabId, now);
+}
+
 /** Adopt a tab the page opened, if its opener is one of ours. Returns whether
- * it was adopted, so the caller knows to persist. */
-export function adoptOpenedTab(tabId: number, openerTabId: number | undefined): boolean {
+ * it was adopted, so the caller knows to persist.
+ *
+ * Chrome also names an opener for a tab the PERSON opens from an agent tab —
+ * Cmd/Ctrl+T, a Cmd-clicked link — and that tab is theirs: adopted, it would be
+ * listed to the agent, readable, and the reaper could close it. Two things tell
+ * them apart: a tab opened because of a call opens during it or right after,
+ * and no page can open a browser page, which is what a new tab starts on. A
+ * link the person Cmd-clicks while the agent acts on that very tab, or within
+ * the window after it, still passes. */
+export function adoptOpenedTab(
+  tabId: number,
+  openerTabId: number | undefined,
+  url = '',
+  now: number = Date.now(),
+): boolean {
   if (typeof openerTabId !== 'number') return false;
   const opener = epochByTab.get(openerTabId);
   if (!opener) return false; // opener is the human's tab, or standalone
   if (epochByTab.has(tabId)) return false; // already ours (we created it)
+  if (url !== '' && !/^(https?|about|blob|data|file):/i.test(url)) return false;
+  const acted = lastAction.get(openerTabId) ?? -Infinity;
+  if (!actionsUnderWay.has(openerTabId) && now - acted > OPENED_BY_CALL_MS) return false;
   const epoch = crypto.randomUUID();
   epochByTab.set(tabId, {
     epoch,
@@ -223,6 +263,7 @@ export function dropEpoch(tabId: number): boolean {
   // Also drop anything queued FOR this tab as an opener: if the opener closed
   // before its result was reported, nobody is going to read that queue.
   adoptedByOpener.delete(tabId);
+  lastAction.delete(tabId);
   return epochByTab.delete(tabId);
 }
 
@@ -276,7 +317,10 @@ export function reconcileEpochs(liveTabIds: Set<number>): number[] {
   for (const tabId of epochByTab.keys()) {
     if (!liveTabIds.has(tabId)) removed.push(tabId);
   }
-  for (const tabId of removed) epochByTab.delete(tabId);
+  for (const tabId of removed) {
+    epochByTab.delete(tabId);
+    lastAction.delete(tabId);
+  }
   return removed;
 }
 
@@ -372,5 +416,7 @@ export function planEviction(tabs: AgentTabInfo[], cap: number, session?: string
 export function clearAllEpochs(): void {
   epochByTab.clear();
   adoptedByOpener.clear();
+  actionsUnderWay.clear();
+  lastAction.clear();
   brokerMode = false;
 }

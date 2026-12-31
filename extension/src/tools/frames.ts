@@ -64,3 +64,46 @@ export async function pageFrameOrigins(tabId: number): Promise<string[]> {
     return [];
   }
 }
+
+/** Elements that hold another document. */
+export const FRAME_OWNER_TAGS = new Set([
+  'IFRAME',
+  'FRAME',
+  'OBJECT',
+  'EMBED',
+  'FENCEDFRAME',
+  'PORTAL',
+]);
+
+export type FrameTreeNode = {
+  frame?: { id?: unknown; url?: unknown; securityOrigin?: unknown };
+  childFrames?: FrameTreeNode[];
+};
+
+/** The url to allowlist-check a frame by: its own http(s) url; else (about:blank,
+ * srcdoc — the usual editor frame) the url of its parent when the parent has the
+ * origin the frame inherited — so a path-pinned entry (`https://x.com/app/*`)
+ * still admits an editor on `/app/edit` — else that origin. Opaque → null. Pure. */
+export function frameGateUrl(tree: FrameTreeNode, frameId: string): string | null {
+  const stack: Array<[FrameTreeNode, FrameTreeNode | null]> = [[tree, null]];
+  for (let n = 0; n < 1000 && stack.length; n++) {
+    const [node, parent] = stack.pop()!;
+    if (node.frame?.id === frameId) {
+      const url = typeof node.frame.url === 'string' ? node.frame.url : '';
+      if (/^https?:\/\//i.test(url)) return url;
+      const origin = node.frame.securityOrigin;
+      if (typeof origin !== 'string' || !/^https?:\/\//i.test(origin)) return null;
+      const parentUrl = parent?.frame?.url;
+      if (typeof parentUrl === 'string' && /^https?:\/\//i.test(parentUrl)) {
+        try {
+          if (new URL(parentUrl).origin === origin) return parentUrl;
+        } catch {
+          // fall through to the bare origin
+        }
+      }
+      return origin + '/';
+    }
+    for (const child of node.childFrames ?? []) stack.push([child, node]);
+  }
+  return null;
+}

@@ -530,7 +530,8 @@ TOOLS: list[Tool] = [
             "canvas, drag-and-drop libraries, games. Give EITHER selector (aimed at a point where "
             "the element is on top) OR x+y in viewport CSS px. covered=true: another element lay "
             "over the target and got the click; hitTarget describes it and hitTargetRef is its "
-            "@eN. not_visible: the target has no size or stays outside the viewport."
+            "@eN. not_visible: the target has no size or stays outside the viewport. In an "
+            "iframe, its own site must be on the allowlist."
         ),
         inputSchema={
             "type": "object",
@@ -670,7 +671,8 @@ TOOLS: list[Tool] = [
             "clicked into. No key events fire: for Enter, Escape or shortcuts use "
             "send_keys. Refused on a focused password field unless allowPassword=true, and "
             "with no_editable_focus when nothing focused can take text (after a navigate "
-            "nothing is; a read-only field counts too)."
+            "nothing is; a read-only field counts too). In an iframe, its own site "
+            "must be on the allowlist."
         ),
         inputSchema={
             "type": "object",
@@ -692,7 +694,8 @@ TOOLS: list[Tool] = [
             "Press keys or shortcuts on whatever element HAS FOCUS; no selector. keys: 'Enter', "
             "'Mod+A' (Cmd on macOS, Ctrl elsewhere), 'Shift+Tab'; several separated by spaces: "
             "'Enter Escape'. To put text in a field use `fill`. Refused on a focused password "
-            "field unless allowPassword=true."
+            "field unless allowPassword=true, and in an iframe whose site is not on the "
+            "allowlist."
         ),
         inputSchema={
             "type": "object",

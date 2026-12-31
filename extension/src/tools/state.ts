@@ -26,7 +26,8 @@
 
 import { attach, CALL_GROUP, cdp, looksLikeSelectorSyntaxError } from './cdp.js';
 import { BridgeError } from './errors.js';
-import { ensureAllowed } from './gates.js';
+import { readDocument } from './document-gate.js';
+import { awaitSettledTab, ensureAllowed } from './gates.js';
 import { getRef, isRef, type RefInfo } from './refs.js';
 import { classifyRefDocument, mainFrameLoaderId } from './resolve.js';
 import { resolveTab } from './tabs.js';
@@ -344,8 +345,27 @@ export const getState: Tool = async (args, ctx) => {
   const maxChars = parseStateMaxChars(args.maxChars);
   const tab = await resolveTab(args);
   await ensureAllowed(tab.url);
+  await awaitSettledTab(tab, ctx?.startedAt);
   await attach(tab.id!);
   const tabId = tab.id!;
+  const { value: elements, url } = await readDocument(tabId, ctx?.startedAt, () =>
+    readStates(tabId, selectors, maxChars, ctx?.startedAt),
+  );
+
+  if (!batch) return { tabId, url, data: elements[0] };
+  return {
+    tabId,
+    url,
+    data: { elements: elements.map((e, i) => ({ selector: selectors[i], ...e })) },
+  };
+};
+
+async function readStates(
+  tabId: number,
+  selectors: string[],
+  maxChars: number,
+  startedAt: number | undefined,
+): Promise<Array<Record<string, unknown>>> {
   const documentRoot = documentRootOnce(tabId);
 
   // SEQUENTIALLY, deliberately. What the batch buys is the one MCP call it
@@ -373,16 +393,10 @@ export const getState: Tool = async (args, ctx) => {
     );
   }
   const needsDocument = resolved.some((r) => !('exists' in r) && typeof r.stamp === 'string');
-  const documentNow = needsDocument ? await mainFrameLoaderId(tabId, ctx?.startedAt) : null;
+  const documentNow = needsDocument ? await mainFrameLoaderId(tabId, startedAt) : null;
   const elements: Array<Record<string, unknown>> = [];
   for (let i = 0; i < selectors.length; i++) {
     elements.push(await probeResolved(tabId, selectors[i], resolved[i], documentNow, maxChars));
   }
-
-  if (!batch) return { tabId, url: tab.url, data: elements[0] };
-  return {
-    tabId,
-    url: tab.url,
-    data: { elements: elements.map((e, i) => ({ selector: selectors[i], ...e })) },
-  };
-};
+  return elements;
+}

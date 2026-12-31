@@ -65,7 +65,16 @@ function installChrome(respond: Respond = () => undefined): Cmd[] {
         if (custom !== undefined) return custom;
         if (method === 'DOM.getDocument') return { root: { nodeId: 1 } };
         if (method === 'Page.getFrameTree')
-          return { frameTree: { frame: { id: 'top', loaderId: LOADER } } };
+          return {
+            frameTree: {
+              frame: { id: 'top', loaderId: LOADER, url: 'https://app.example.com/' },
+            },
+          };
+        if (method === 'Page.getLayoutMetrics')
+          return { cssVisualViewport: { pageX: 0, pageY: 0, scale: 1 } };
+        if (method === 'DOM.getNodeForLocation') return { backendNodeId: 9, frameId: 'top' };
+        if (method === 'DOM.describeNode' && params.backendNodeId === 9)
+          return { node: { nodeName: 'DIV' } };
         if (method === 'DOM.querySelector') return { nodeId: 2 };
         if (method === 'DOM.resolveNode') return { object: { objectId: 'el' } };
         if (method === 'Runtime.evaluate') {

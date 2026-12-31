@@ -19,6 +19,8 @@ import {
   getEpoch,
   hydrateEpochs,
   adoptOpenedTab,
+  beginAction,
+  endAction,
   agentTabInfo,
   takeAdoptedTabs,
   markHumanTab,
@@ -408,6 +410,7 @@ describe('adopting a tab the PAGE opened', () => {
     // stranger (owner-scoped list_tabs hid it, the popup sweep missed it, the
     // reaper never counted it) while the agent could not name it at all.
     mintEpoch(5, 'writer');
+    beginAction(5);
     expect(adoptOpenedTab(6, 5)).toBe(true);
     expect(getEpoch(6)).toEqual(expect.any(String));
     expect(getEpoch(6)).not.toBe(getEpoch(5)); // its own epoch, not the opener's
@@ -425,6 +428,39 @@ describe('adopting a tab the PAGE opened', () => {
     expect(agentTabIds()).toEqual(new Set([5]));
   });
 
+  describe('but not one the PERSON opened from an agent tab', () => {
+    const LATER = 60_000; // no call has touched the opener for a while
+
+    it('Cmd+T and Cmd-click name the agent tab as opener too', () => {
+      mintEpoch(5, 'writer');
+      endAction(5, 0);
+      touchTab(5, LATER); // the agent has only been reading since
+      expect(adoptOpenedTab(6, 5, 'https://bank.example/', LATER)).toBe(false);
+      expect(agentTabIds()).toEqual(new Set([5]));
+      expect(takeAdoptedTabs(5)).toEqual([]);
+    });
+
+    it('a new-tab page is theirs even while a call is running', () => {
+      mintEpoch(5, 'writer');
+      beginAction(5);
+      expect(adoptOpenedTab(6, 5, 'chrome://newtab/')).toBe(false);
+      expect(adoptOpenedTab(7, 5, 'about:blank')).toBe(true); // window.open('')
+      expect(adoptOpenedTab(8, 5, 'https://sso.example/')).toBe(true);
+      endAction(5);
+    });
+
+    it('a call counts for as long as it runs, and a few seconds after', () => {
+      mintEpoch(5, 'writer');
+      beginAction(5);
+      beginAction(5);
+      endAction(5, 0);
+      expect(adoptOpenedTab(6, 5, 'https://a.example/', LATER)).toBe(true); // one still runs
+      endAction(5, 0);
+      expect(adoptOpenedTab(7, 5, 'https://b.example/', 4_000)).toBe(true);
+      expect(adoptOpenedTab(8, 5, 'https://c.example/', 5_001)).toBe(false);
+    });
+  });
+
   it('never re-mints over a tab we already own', () => {
     const own = mintEpoch(5, 'writer');
     mintEpoch(6, 'writer');
@@ -438,6 +474,7 @@ describe('adopting a tab the PAGE opened', () => {
     // The daemon records ownership from this list; reporting twice would be
     // harmless, but never reporting is a tab nobody can name.
     mintEpoch(5, 'writer');
+    beginAction(5);
     adoptOpenedTab(6, 5);
     adoptOpenedTab(7, 5);
     const first = takeAdoptedTabs(5);
@@ -449,6 +486,8 @@ describe('adopting a tab the PAGE opened', () => {
   it('keeps each opener queue separate', () => {
     mintEpoch(5, 'a');
     mintEpoch(50, 'b');
+    beginAction(5);
+    beginAction(50);
     adoptOpenedTab(6, 5);
     adoptOpenedTab(60, 50);
     expect(takeAdoptedTabs(50).map((t) => t.tabId)).toEqual([60]);
@@ -457,6 +496,7 @@ describe('adopting a tab the PAGE opened', () => {
 
   it('bounds a page that opens tabs in a loop', () => {
     mintEpoch(5, 'writer');
+    beginAction(5);
     for (let id = 100; id < 140; id++) adoptOpenedTab(id, 5);
     // The queue is capped; the tabs themselves are still adopted, so the popup
     // sweep and the reaper still see them.
@@ -466,6 +506,7 @@ describe('adopting a tab the PAGE opened', () => {
 
   it('drops a queue whose opener closed — nobody will read it', () => {
     mintEpoch(5, 'writer');
+    beginAction(5);
     adoptOpenedTab(6, 5);
     dropEpoch(5);
     expect(takeAdoptedTabs(5)).toEqual([]);
