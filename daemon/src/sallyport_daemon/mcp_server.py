@@ -530,7 +530,7 @@ TOOLS: list[Tool] = [
             "canvas, drag-and-drop libraries, games. Give EITHER selector (aimed at a point where "
             "the element is on top) OR x+y in viewport CSS px. covered=true: another element lay "
             "over the target and got the click; hitTarget describes it and hitTargetRef is its "
-            "@eN. clicksSent < clickCount: the page navigated or stalled in between. not_visible: the target "
+            "@eN. clicksSent < clickCount: the page navigated or stalled. not_visible: the target "
             "has no size or stays outside the viewport. In an iframe, its own site must be on "
             "the allowlist."
         ),
