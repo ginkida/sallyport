@@ -120,7 +120,7 @@ CASES: list[dict[str, object]] = [
     {
         "name": "envelope_tool_call",
         "input": {
-            "v": 1,
+            "v": 2,
             "ts": 1700000000,
             "nonce": "AAAAAAAAAAAAAAAAAAAAAA==",
             "type": "tool_call",
@@ -131,7 +131,7 @@ CASES: list[dict[str, object]] = [
     {
         "name": "envelope_tool_result_ok",
         "input": {
-            "v": 1,
+            "v": 2,
             "ts": 1700000001,
             "nonce": "BBBBBBBBBBBBBBBBBBBBBB==",
             "type": "tool_result",
@@ -142,7 +142,7 @@ CASES: list[dict[str, object]] = [
     {
         "name": "envelope_tool_result_error",
         "input": {
-            "v": 1,
+            "v": 2,
             "ts": 1700000002,
             "nonce": "CCCCCCCCCCCCCCCCCCCCCC==",
             "type": "tool_result",

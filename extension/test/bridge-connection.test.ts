@@ -37,6 +37,8 @@ const SECRET_B64 = Buffer.from(SECRET_BYTES).toString('base64');
 // FakeWebSocket — lets tests open/close/message at will.
 // ---------------------------------------------------------------------------
 
+const CHALLENGE = Buffer.alloc(32, 7).toString('base64');
+
 type Listener<T = unknown> = (evt: T) => void;
 
 class FakeWebSocket {
@@ -47,6 +49,8 @@ class FakeWebSocket {
   url: string;
   readyState: number = 0; // CONNECTING
   sent: string[] = [];
+  /** Off: the test plays the daemon's half of the handshake itself. */
+  static autoHandshake = true;
   private listeners: Record<string, Listener[]> = {};
 
   constructor(url: string) {
@@ -63,6 +67,13 @@ class FakeWebSocket {
       throw new Error('WebSocket is not OPEN');
     }
     this.sent.push(data);
+    const frame = JSON.parse(data);
+    if (FakeWebSocket.autoHandshake && frame.type === 'hello') {
+      const { clientNonce } = frame.body;
+      queueMicrotask(() =>
+        this.simulateMessage(JSON.stringify(signEnvelope('hello_ack', { clientNonce }))),
+      );
+    }
   }
 
   close(): void {
@@ -75,6 +86,9 @@ class FakeWebSocket {
   simulateOpen(): void {
     this.readyState = FakeWebSocket.OPEN;
     this.fire('open', new Event('open'));
+    if (FakeWebSocket.autoHandshake) {
+      this.simulateMessage(JSON.stringify({ v: 2, type: 'challenge', nonce: CHALLENGE }));
+    }
   }
 
   simulateMessage(text: string): void {
@@ -133,6 +147,7 @@ function makeDeps(overrides: Partial<Deps> = {}): {
   alarmCalls: { create: string[]; clear: string[] };
 } {
   FakeWebSocket.instances = [];
+  FakeWebSocket.autoHandshake = true;
   const statusLog: StatusSnapshot[] = [];
   const alarmCalls = { create: [] as string[], clear: [] as string[] };
 
@@ -159,7 +174,7 @@ function signEnvelope(
   opts: { id?: string; ts?: number; nonce?: string } = {},
 ): Record<string, unknown> {
   const env: Record<string, unknown> = {
-    v: 1,
+    v: 2,
     ts: opts.ts ?? Math.floor(Date.now() / 1000),
     nonce: opts.nonce ?? Buffer.from(`n-${Math.random()}`).toString('base64'),
     type,
@@ -217,7 +232,7 @@ describe('BridgeConnection state — basics', () => {
 });
 
 describe('BridgeConnection — connection lifecycle', () => {
-  it('transitions to connected on WS open and pushes status', async () => {
+  it('transitions to connected once the daemon has answered and pushes status', async () => {
     const { deps, statusLog } = makeDeps();
     const bridge = new BridgeConnection(deps);
 
@@ -225,9 +240,8 @@ describe('BridgeConnection — connection lifecycle', () => {
     expect(FakeWebSocket.instances).toHaveLength(1);
     const ws = FakeWebSocket.instances[0];
     ws.simulateOpen();
-    await until(() => ws.sent.length === 1);
+    await until(() => bridge.status().state === 'connected');
 
-    expect(bridge.status().state).toBe('connected');
     expect(statusLog.at(-1)?.state).toBe('connected');
     const hello = JSON.parse(ws.sent[0]);
     expect(hello.type).toBe('hello');
@@ -289,7 +303,8 @@ describe('BridgeConnection — connection lifecycle', () => {
     ws.simulateMessage(
       JSON.stringify(signEnvelope('tool_call', { name: 'read_text', args: {} }, { id: 'r9' })),
     );
-    await until(() => ws.sent.length === 1);
+    // Serialising 16 MiB takes a loaded machine a while.
+    await until(() => ws.sent.length === 1, { timeoutMs: 4000 });
 
     const out = JSON.parse(ws.sent[0]);
     expect(out.type).toBe('tool_result');
@@ -369,7 +384,7 @@ describe('BridgeConnection — connection lifecycle', () => {
     // Hand-crafted bad mac
     ws.simulateMessage(
       JSON.stringify({
-        v: 1,
+        v: 2,
         ts: Math.floor(Date.now() / 1000),
         nonce: 'BBBBBBBBBBBBBBBBBBBBBB==',
         type: 'tool_call',
@@ -516,7 +531,7 @@ describe('BridgeConnection — keep-alive', () => {
     await bridge.start();
     const ws = FakeWebSocket.instances[0];
     ws.simulateOpen();
-    await until(() => ws.sent.length === 1);
+    await until(() => bridge.status().state === 'connected');
     ws.sent = [];
     await bridge.onKeepaliveAlarm();
     await until(() => ws.sent.length === 1);
@@ -655,8 +670,9 @@ describe('BridgeConnection — Reconnect-button regressions', () => {
       body: unknown,
       id?: string,
     ) {
-      signCalls += 1;
-      if (signCalls === 1) {
+      // The spy sees every Signer, a bridge of an earlier test still pinging too.
+      if (type === 'hello') signCalls += 1;
+      if (type === 'hello' && signCalls === 1) {
         await gate;
         const out = await realSign.call(this, type, body, id);
         firstSignReturned = true;
@@ -682,6 +698,7 @@ describe('BridgeConnection — Reconnect-button regressions', () => {
 
     expect(ws1.sent).toHaveLength(0);
     expect(bridge.status().state).toBe('connecting'); // ws2 still owns the slot
+    expect(bridge.status().lastError).toBeNull(); // …and the dead one reports nothing
 
     spy.mockRestore();
 
@@ -909,17 +926,163 @@ describe('BridgeConnection — stale-guard races across awaits', () => {
   });
 });
 
+/** Open the socket and take the bridge up to its hello, playing the daemon's
+ * half of the handshake by hand from there. */
+async function openAndHello(
+  bridge: BridgeConnection,
+): Promise<{ ws: FakeWebSocket; clientNonce: string }> {
+  FakeWebSocket.autoHandshake = false;
+  await bridge.start();
+  const ws = FakeWebSocket.instances.at(-1)!;
+  ws.simulateOpen();
+  ws.simulateMessage(JSON.stringify({ v: 2, type: 'challenge', nonce: CHALLENGE }));
+  await until(() => ws.sent.length === 1);
+  return { ws, clientNonce: JSON.parse(ws.sent[0]).body.clientNonce };
+}
+
+describe('handshake — each side proves itself on THIS connection', () => {
+  const ack = (body: Record<string, unknown>): string =>
+    JSON.stringify(signEnvelope('hello_ack', body));
+
+  it('says nothing to whoever holds the port until it is challenged', async () => {
+    // The old hello went out on open, valid for 30 s on ANY connection: a
+    // process holding the port could replay it to the real daemon.
+    const { deps } = makeDeps();
+    FakeWebSocket.autoHandshake = false;
+    const bridge = new BridgeConnection(deps);
+    await bridge.start();
+    const ws = FakeWebSocket.instances[0];
+    ws.simulateOpen();
+    await flush();
+    expect(ws.sent).toEqual([]);
+    expect(bridge.status().state).toBe('connecting');
+    await bridge.disconnect();
+  });
+
+  it('a result left over from the last connection is not its first frame', async () => {
+    let finish: (() => void) | undefined;
+    const { deps } = makeDeps({
+      reconnectBaseMs: 1,
+      runTool: () =>
+        new Promise((resolve) => {
+          finish = () => resolve({ ok: true, data: {} });
+        }),
+    });
+    const bridge = new BridgeConnection(deps);
+    await bridge.start();
+    const old = FakeWebSocket.instances[0];
+    old.simulateOpen();
+    await until(() => bridge.status().state === 'connected');
+    old.simulateMessage(
+      JSON.stringify(signEnvelope('tool_call', { name: 'list_tabs' }, { id: 'r1' })),
+    );
+    await until(() => finish !== undefined);
+    FakeWebSocket.autoHandshake = false;
+    old.simulateClose();
+    await until(() => FakeWebSocket.instances.length === 2);
+    const next = FakeWebSocket.instances[1];
+    next.simulateOpen();
+    finish!();
+    await flush();
+    await flush();
+    next.simulateMessage(JSON.stringify({ v: 2, type: 'challenge', nonce: CHALLENGE }));
+    await until(() => next.sent.length > 0);
+    expect(next.sent.map((frame) => JSON.parse(frame).type)).toEqual(['hello']);
+    await bridge.disconnect();
+  });
+
+  it('binds its hello to the challenge, with a fresh nonce of its own each time', async () => {
+    const { deps } = makeDeps();
+    const first = await openAndHello(new BridgeConnection(deps));
+    const second = await openAndHello(new BridgeConnection(deps));
+    const { body } = JSON.parse(first.ws.sent[0]);
+    expect(body.challenge).toBe(CHALLENGE);
+    expect(first.clientNonce.length).toBeGreaterThanOrEqual(16);
+    expect(second.clientNonce).not.toBe(first.clientNonce);
+  });
+
+  it('is connected only by an ack that echoes that nonce, and runs nothing before it', async () => {
+    const runTool = vi.fn(async () => ({ ok: true as const, data: {} }));
+    const seen: boolean[] = [];
+    const { deps } = makeDeps({ runTool, onBrokerMode: (b) => seen.push(b) });
+    const bridge = new BridgeConnection(deps);
+    const { ws, clientNonce } = await openAndHello(bridge);
+
+    // Frames with a valid MAC, recorded from an earlier connection.
+    ws.simulateMessage(ack({ broker: false }));
+    ws.simulateMessage(ack({ broker: false, clientNonce: 'from-another-connection' }));
+    ws.simulateMessage(
+      JSON.stringify(signEnvelope('tool_call', { name: 'evaluate', args: {} }, { id: 'r1' })),
+    );
+    await flush();
+    expect(bridge.status().state).toBe('connecting');
+    expect(runTool).not.toHaveBeenCalled();
+    expect(seen).toEqual([]);
+    expect(ws.sent).toHaveLength(1);
+
+    ws.simulateMessage(ack({ broker: true, clientNonce }));
+    await until(() => bridge.status().state === 'connected');
+    expect(seen).toEqual([true]);
+  });
+
+  it('answers one challenge per connection, and never an oversized one', async () => {
+    const { deps } = makeDeps();
+    FakeWebSocket.autoHandshake = false;
+    const bridge = new BridgeConnection(deps);
+    await bridge.start();
+    const ws = FakeWebSocket.instances[0];
+    ws.simulateOpen();
+    const challenge = (nonce: unknown): void =>
+      ws.simulateMessage(JSON.stringify({ v: 2, type: 'challenge', nonce }));
+    challenge('x'.repeat(129));
+    challenge('');
+    challenge(7);
+    await flush();
+    expect(ws.sent).toEqual([]);
+    challenge(CHALLENGE);
+    await until(() => ws.sent.length === 1);
+    challenge(Buffer.alloc(32, 8).toString('base64'));
+    await flush();
+    expect(ws.sent).toHaveLength(1);
+    await bridge.disconnect();
+  });
+
+  it('hangs up on a silent peer and keeps backing off', async () => {
+    const { deps } = makeDeps({ handshakeTimeoutMs: 5, reconnectBaseMs: 1, reconnectMaxMs: 40 });
+    FakeWebSocket.autoHandshake = false;
+    const bridge = new BridgeConnection(deps);
+    await bridge.start();
+    for (let n = 1; n <= 3; n++) {
+      await until(() => FakeWebSocket.instances.length === n);
+      FakeWebSocket.instances[n - 1].simulateOpen();
+    }
+    await until(() => FakeWebSocket.instances.length === 4);
+    expect(FakeWebSocket.instances[0].readyState).toBe(FakeWebSocket.CLOSED);
+    // An open socket is not a success: the counter was never reset.
+    const { reconnectAttempt } = bridge as unknown as { reconnectAttempt: number };
+    expect(reconnectAttempt).toBe(3);
+    await bridge.disconnect();
+  });
+
+  it('says why when the daemon hangs up on its hello', async () => {
+    const { deps } = makeDeps({ reconnectBaseMs: 100000, reconnectMaxMs: 100000 });
+    const bridge = new BridgeConnection(deps);
+    const { ws } = await openAndHello(bridge);
+    ws.simulateClose();
+    expect(bridge.status().state).toBe('disconnected');
+    expect(bridge.status().lastError).toMatch(/refused the connection/);
+    await bridge.disconnect();
+  });
+});
+
 describe('broker-mode signal (hello_ack body)', () => {
   it('forwards broker:true from the hello_ack to onBrokerMode', async () => {
     const seen: boolean[] = [];
     const { deps } = makeDeps({ onBrokerMode: (b) => seen.push(b) });
     const bridge = new BridgeConnection(deps);
-    await bridge.start();
-    const ws = FakeWebSocket.instances[0];
-    ws.simulateOpen();
-    await until(() => ws.sent.length === 1); // hello sent
+    const { ws, clientNonce } = await openAndHello(bridge);
 
-    ws.simulateMessage(JSON.stringify(signEnvelope('hello_ack', { broker: true })));
+    ws.simulateMessage(JSON.stringify(signEnvelope('hello_ack', { broker: true, clientNonce })));
     await until(() => seen.length === 1);
     expect(seen).toEqual([true]);
   });
@@ -928,12 +1091,11 @@ describe('broker-mode signal (hello_ack body)', () => {
     const seen: Array<string | undefined> = [];
     const { deps } = makeDeps({ onBrokerMode: (_b, boot) => seen.push(boot) });
     const bridge = new BridgeConnection(deps);
-    await bridge.start();
-    const ws = FakeWebSocket.instances[0];
-    ws.simulateOpen();
-    await until(() => ws.sent.length === 1);
+    const { ws, clientNonce } = await openAndHello(bridge);
 
-    ws.simulateMessage(JSON.stringify(signEnvelope('hello_ack', { broker: true, boot: 'abc' })));
+    ws.simulateMessage(
+      JSON.stringify(signEnvelope('hello_ack', { broker: true, boot: 'abc', clientNonce })),
+    );
     await until(() => seen.length === 1);
     ws.simulateMessage(JSON.stringify(signEnvelope('hello_ack', { broker: true })));
     await until(() => seen.length === 2);
@@ -946,12 +1108,9 @@ describe('broker-mode signal (hello_ack body)', () => {
     const seen: boolean[] = [];
     const { deps } = makeDeps({ onBrokerMode: (b) => seen.push(b) });
     const bridge = new BridgeConnection(deps);
-    await bridge.start();
-    const ws = FakeWebSocket.instances[0];
-    ws.simulateOpen();
-    await until(() => ws.sent.length === 1);
+    const { ws, clientNonce } = await openAndHello(bridge);
 
-    ws.simulateMessage(JSON.stringify(signEnvelope('hello_ack', {})));
+    ws.simulateMessage(JSON.stringify(signEnvelope('hello_ack', { clientNonce })));
     await until(() => seen.length === 1);
     expect(seen).toEqual([false]);
   });
@@ -984,10 +1143,7 @@ describe('broker-mode signal (hello_ack body)', () => {
       },
     });
     const bridge = new BridgeConnection(deps);
-    await bridge.start();
-    const ws = FakeWebSocket.instances[0];
-    ws.simulateOpen();
-    await until(() => ws.sent.length === 1); // hello signed by the real signer
+    const { ws, clientNonce } = await openAndHello(bridge); // hello signed by the real signer
 
     // Swap in a signer that makes the hello_ack verify SLOWER than the
     // tool_call's. Without in-order processing the tool_call wins the race and
@@ -999,11 +1155,11 @@ describe('broker-mode signal (hello_ack body)', () => {
       },
       hasSecret: () => true,
       async sign(type: string, body: unknown, id?: string) {
-        return { v: 1, ts: 0, nonce: 'n', type, body, id, mac: 'x' };
+        return { v: 2, ts: 0, nonce: 'n', type, body, id, mac: 'x' };
       },
     };
 
-    ws.simulateMessage(JSON.stringify({ type: 'hello_ack', body: { broker: true } }));
+    ws.simulateMessage(JSON.stringify({ type: 'hello_ack', body: { broker: true, clientNonce } }));
     ws.simulateMessage(
       JSON.stringify({ type: 'tool_call', id: 'r1', body: { name: 'snapshot', args: {} } }),
     );

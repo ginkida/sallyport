@@ -1,4 +1,4 @@
-import { decodeSecret, Signer, type ReplayCacheStore } from './crypto.js';
+import { decodeSecret, randomNonce, Signer, type ReplayCacheStore } from './crypto.js';
 import { type SignedEnvelope } from './protocol.js';
 
 export type ConnectionState = 'disconnected' | 'connecting' | 'connected' | 'no_secret';
@@ -54,6 +54,8 @@ export type Deps = {
   reconnectMaxMs?: number;
   /** Keep-alive ping cadence override for tests (default 20s). */
   keepaliveIntervalMs?: number;
+  /** Handshake deadline override for tests (default 5s). */
+  handshakeTimeoutMs?: number;
 };
 
 const ALARM_RECONNECT = 'sallyport_reconnect';
@@ -76,6 +78,13 @@ const KEEPALIVE_INTERVAL_MS = 20000;
 // chrome.alarms' production floor is 30s; 0.5 min is the tightest recurring
 // wake-up Chrome will honour.
 const KEEPALIVE_ALARM_PERIOD_MIN = 0.5;
+
+/** How long the peer gets to complete the handshake (challenge → hello → ack).
+ * It is a loopback exchange; under the daemon's own 10 s hello deadline, so an
+ * older daemon that waits for us to speak first is reported as such. */
+const HANDSHAKE_TIMEOUT_MS = 5000;
+/** Bound on what an unauthenticated peer can make us sign. The daemon sends 44. */
+const MAX_CHALLENGE_CHARS = 128;
 
 const DEFAULT_SERVER_URL = 'ws://127.0.0.1:10086/ws';
 
@@ -108,6 +117,14 @@ export function exceedsFrameLimit(text: string, limit: number): boolean {
   return new TextEncoder().encode(text).length > limit;
 }
 
+/** The nonce of the daemon's opening frame — the only one we read unsigned. */
+function challengeOf(raw: unknown): string | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const frame = raw as { type?: unknown; nonce?: unknown };
+  if (frame.type !== 'challenge' || typeof frame.nonce !== 'string') return null;
+  return frame.nonce !== '' && frame.nonce.length <= MAX_CHALLENGE_CHARS ? frame.nonce : null;
+}
+
 export class BridgeConnection {
   private ws: WebSocket | null = null;
   private signer: Signer;
@@ -119,6 +136,14 @@ export class BridgeConnection {
   /** Periodic ping while connected — keeps the MV3 worker + socket alive. */
   private keepaliveTimer: ReturnType<typeof setInterval> | null = null;
   private lastError: string | null = null;
+  /** The handshake under way on `this.ws`: our nonce once the hello is out, and
+   * its deadline. Null once the daemon has proved itself with a hello_ack that
+   * echoes the nonce — only then is the connection live. */
+  private handshake: {
+    ws: WebSocket;
+    clientNonce: string | null;
+    timer: ReturnType<typeof setTimeout>;
+  } | null = null;
   /** Session-local mirror of settings.paused. Set synchronously (before any
    * await) in pause()/resume() so an in-flight connect() observes a pause
    * that lands during one of its awaits. Storage stays authoritative across
@@ -262,6 +287,7 @@ export class BridgeConnection {
       }
       this.ws = null;
     }
+    this.clearHandshake();
     this.state = 'disconnected';
     this.shouldReconnect = true;
     this.ensureKeepaliveAlarm();
@@ -283,6 +309,7 @@ export class BridgeConnection {
       }
       this.ws = null;
     }
+    this.clearHandshake();
     this.state = 'disconnected';
   }
 
@@ -345,39 +372,20 @@ export class BridgeConnection {
     }
     this.ws = ws;
 
-    ws.addEventListener('open', async () => {
+    ws.addEventListener('open', () => {
       // If this WS was orphaned (e.g. user clicked Reconnect mid-connect,
       // which tore us down and started a new socket), bail out — the new
       // connection owns the state.
       if (this.ws !== ws) return;
-      try {
-        const env = await this.signer.sign('hello', {
-          extensionVersion: this.deps.extensionVersion,
-        });
-        // The orphan guard above goes stale across the `await`: a
-        // user-triggered reconnectNow() can tear down `ws` and install a
-        // fresh socket while we were signing. Re-check ownership before
-        // mutating shared state — otherwise we'd flip to 'connected' on a
-        // dead socket and clearReconnectTimer() would kill the *new*
-        // socket's pending retry.
-        if (this.ws !== ws) return;
-        if (ws.readyState === this.deps.WebSocket.OPEN) {
-          ws.send(JSON.stringify(env));
-        }
-        this.state = 'connected';
-        this.lastError = null;
-        this.reconnectAttempt = 0;
-        this.clearReconnectTimer();
-        this.startKeepalive(ws);
-        this.pushStatus();
-      } catch (e) {
-        this.lastError = (e as Error).message;
-        try {
-          ws.close();
-        } catch {
-          /* noop */
-        }
-      }
+      // An open socket says nothing about who is listening: any local process
+      // can hold the port while no daemon runs. We speak only after the
+      // daemon's challenge, and are 'connected' only once it has proved itself.
+      this.clearHandshake();
+      const timer = setTimeout(
+        () => this.failHandshake(ws),
+        this.deps.handshakeTimeoutMs ?? HANDSHAKE_TIMEOUT_MS,
+      );
+      this.handshake = { ws, clientNonce: null, timer };
     });
 
     // VERIFY frames strictly in arrival order — chain each on the previous — so
@@ -398,12 +406,19 @@ export class BridgeConnection {
     // single bad frame can never break the chain for later frames.
     let inbound: Promise<void> = Promise.resolve();
     ws.addEventListener('message', (evt: MessageEvent) => {
-      inbound = inbound.then(() => this.dispatchMessage(evt)).catch(() => {});
+      inbound = inbound.then(() => this.dispatchMessage(ws, evt)).catch(() => {});
     });
 
     ws.addEventListener('close', () => {
       if (this.ws === ws) {
         this.ws = null;
+        // Hung up on after our hello: it was refused.
+        if (this.handshake?.clientNonce) {
+          this.lastError ??=
+            'the daemon refused the connection — wrong secret, or another browser is attached ' +
+            '(run: sallyport-daemon doctor)';
+        }
+        this.clearHandshake();
         this.state = 'disconnected';
         this.stopKeepalive();
         this.pushStatus();
@@ -422,6 +437,46 @@ export class BridgeConnection {
         this.lastError = 'connection error';
       }
     });
+  }
+
+  private clearHandshake(): void {
+    if (this.handshake) clearTimeout(this.handshake.timer);
+    this.handshake = null;
+  }
+
+  /** The peer did not complete the handshake in time: hang up, and let the
+   * close handler schedule the next attempt with the backoff still growing. */
+  private failHandshake(ws: WebSocket): void {
+    if (this.handshake?.ws !== ws) return;
+    this.lastError =
+      this.handshake.clientNonce === null
+        ? 'the daemon sent no challenge — update it (sallyport), it may be older than this extension'
+        : (this.lastError ?? 'the daemon did not confirm the pairing — check the secret');
+    this.clearHandshake();
+    try {
+      ws.close();
+    } catch {
+      /* noop */
+    }
+  }
+
+  /** Answer the daemon's challenge with a hello that is worth nothing on any
+   * other connection, carrying a nonce of our own for the daemon to echo. */
+  private async answerChallenge(ws: WebSocket, challenge: string): Promise<void> {
+    const handshake = this.handshake;
+    if (handshake?.ws !== ws || handshake.clientNonce !== null) return;
+    const clientNonce = randomNonce();
+    handshake.clientNonce = clientNonce;
+    const env = await this.signer.sign('hello', {
+      extensionVersion: this.deps.extensionVersion,
+      challenge,
+      clientNonce,
+    });
+    // The guard above goes stale across the `await`: a user-triggered
+    // reconnectNow() can tear down `ws` and install a fresh socket while we
+    // were signing.
+    if (this.ws !== ws || ws.readyState !== this.deps.WebSocket.OPEN) return;
+    ws.send(JSON.stringify(env));
   }
 
   private clearReconnectTimer(): void {
@@ -486,11 +541,23 @@ export class BridgeConnection {
    * and then detached, so concurrent calls from different sessions overlap
    * instead of queueing behind each other. Swallows its own errors so the chain
    * is never broken by a bad frame or a failing tool dispatch. */
-  private async dispatchMessage(evt: MessageEvent): Promise<void> {
+  private async dispatchMessage(ws: WebSocket, evt: MessageEvent): Promise<void> {
+    // A frame still queued from a socket we have since replaced.
+    if (this.ws !== ws) return;
     let raw: unknown;
     try {
       raw = JSON.parse(evt.data as string);
     } catch {
+      return;
+    }
+    const challenge = this.handshake?.ws === ws ? challengeOf(raw) : null;
+    if (challenge !== null) {
+      try {
+        await this.answerChallenge(ws, challenge);
+      } catch (e) {
+        this.lastError = (e as Error).message;
+        ws.close();
+      }
       return;
     }
     let env: SignedEnvelope;
@@ -501,6 +568,8 @@ export class BridgeConnection {
       this.pushStatus();
       return;
     }
+    if (this.ws !== ws) return;
+    if (this.handshake?.ws === ws && !this.completeHandshake(ws, env)) return;
     // `handleEnvelope` is async (it dispatches tools and signs the reply).
     // Awaiting it here and catching keeps a failure in tool execution or
     // signing from becoming an unhandled promise rejection — mirrors the
@@ -511,6 +580,23 @@ export class BridgeConnection {
       this.lastError = 'tool dispatch error: ' + (e as Error).message;
       this.pushStatus();
     }
+  }
+
+  /** Until the handshake is complete exactly one frame counts: a hello_ack that
+   * echoes the nonce we sent on THIS connection. A valid MAC alone may be a
+   * recording. True once the connection is live. */
+  private completeHandshake(ws: WebSocket, env: SignedEnvelope): boolean {
+    const clientNonce = this.handshake?.clientNonce ?? null;
+    if (clientNonce === null || env.type !== 'hello_ack') return false;
+    if ((env.body as { clientNonce?: unknown } | null)?.clientNonce !== clientNonce) return false;
+    this.clearHandshake();
+    this.state = 'connected';
+    this.lastError = null;
+    this.reconnectAttempt = 0;
+    this.clearReconnectTimer();
+    this.startKeepalive(ws);
+    this.pushStatus();
+    return true;
   }
 
   private async handleEnvelope(env: SignedEnvelope): Promise<void> {
@@ -606,8 +692,16 @@ export class BridgeConnection {
   }
 
   private async sendSigned(type: string, body: unknown, id?: string): Promise<void> {
-    if (!this.ws || this.ws.readyState !== this.deps.WebSocket.OPEN) return;
-    if (!this.signer.hasSecret()) return;
+    const ws = this.ws;
+    // Only over a connection whose handshake is done. A result that outlived the
+    // previous one would otherwise be the first frame of the next, where the
+    // daemon expects a hello and hangs up.
+    const live = (): boolean =>
+      ws !== null &&
+      this.ws === ws &&
+      this.state === 'connected' &&
+      ws.readyState === this.deps.WebSocket.OPEN;
+    if (!live() || !this.signer.hasSecret()) return;
     const env = await this.signer.sign(type, body, id);
     const text = JSON.stringify(env);
     if (exceedsFrameLimit(text, MAX_RESULT_FRAME_BYTES)) {
@@ -615,7 +709,7 @@ export class BridgeConnection {
       // leg; the caller degrades this to a signed error the daemon can read.
       throw new OversizeFrameError(text.length);
     }
-    this.ws.send(text);
+    if (live()) ws!.send(text);
   }
 
   private pushStatus(): void {

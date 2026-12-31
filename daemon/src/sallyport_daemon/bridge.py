@@ -8,6 +8,9 @@ attached, awaiting the signed response.
 from __future__ import annotations
 
 import asyncio
+import base64
+import hmac
+import json
 import logging
 import secrets as _secrets
 import time
@@ -18,7 +21,7 @@ from typing import Any
 import websockets
 from websockets.asyncio.server import ServerConnection, serve
 
-from .protocol import Envelope, ProtocolError, Signer
+from .protocol import CHALLENGE_TYPE, PROTOCOL_VERSION, Envelope, ProtocolError, Signer
 from .scheduling import (
     DEFAULT_MAX_CONCURRENT_CALLS,
     DEFAULT_QUEUE_TIMEOUT_S,
@@ -248,14 +251,22 @@ class Bridge:
                     except Exception:  # noqa: BLE001,S110 - best effort on shutdown
                         log.debug("ws: error closing client during shutdown", exc_info=True)
 
-    async def _authenticate_client(self, ws: ServerConnection) -> bool:
-        """Pre-slot authentication: refuse browser-page origins, then require a
-        valid signed hello within ``hello_timeout``. Returns ``True`` iff the peer
+    async def _authenticate_client(self, ws: ServerConnection) -> str | None:
+        """Pre-slot authentication: refuse browser-page origins, send this
+        connection's random challenge, then require a signed hello that answers
+        it within ``hello_timeout``. Returns the peer's own nonce (echoed in the
+        hello_ack, which proves us to the extension in turn) iff the peer
         authenticated; on any failure it closes ``ws`` (no reason echoed to a
-        possibly-hostile peer) and returns ``False``. Runs BEFORE the single-client
+        possibly-hostile peer) and returns ``None``. Runs BEFORE the single-client
         slot is claimed, so an unauthenticated peer can neither occupy the slot
         (denying service to the real extension) nor learn whether an extension is
-        currently attached."""
+        currently attached.
+
+        The challenge is what makes a hello worth nothing on any other
+        connection. A valid MAC and a fresh timestamp are not enough: a process
+        listening on the port while no daemon runs is handed one by the
+        extension's own reconnects, and the nonce cache of the daemon that
+        starts next is empty."""
         # A web page can open a cross-origin WebSocket to 127.0.0.1 without any
         # special permission. The real extension's service worker sends a
         # chrome-extension:// Origin; non-browser clients send none (and must
@@ -266,20 +277,28 @@ class Bridge:
             log.warning("ws: rejecting connection with browser-page origin %r", origin)
             self._record_handshake_error(f"rejected browser-page origin: {origin}")
             await ws.close(code=1008, reason="forbidden origin")
-            return False
+            return None
+        challenge = base64.b64encode(_secrets.token_bytes(32)).decode("ascii")
         try:
+            # Unsigned: it carries nothing but randomness, and signing it would
+            # hand frames under the shared secret to an unauthenticated peer.
+            # Not `_send_raw`: such a peer must not hold the shared send lock.
+            await ws.send(
+                json.dumps({"v": PROTOCOL_VERSION, "type": CHALLENGE_TYPE, "nonce": challenge})
+            )
             raw = await asyncio.wait_for(ws.recv(), timeout=self._hello_timeout)
         except (asyncio.TimeoutError, websockets.ConnectionClosed):
             log.warning("ws: closing client that sent no hello within %.0fs", self._hello_timeout)
             self._record_handshake_error(f"no signed hello within {self._hello_timeout:.0f}s")
             await ws.close(code=1008, reason="hello required")
-            return False
+            return None
         try:
             if isinstance(raw, bytes):
                 raise ProtocolError("binary frame before hello")
             env = self._signer.verify(self._parse_json(raw))
             if env.type != "hello":
                 raise ProtocolError(f"expected hello, got {env.type!r}")
+            peer_nonce = self._check_hello(env.body, challenge)
         except (ProtocolError, RecursionError) as exc:
             # RecursionError: a deeply-nested frame can blow the parser /
             # canonicaliser stack — same treatment as any malformed frame.
@@ -287,8 +306,24 @@ class Bridge:
             log.warning("ws: rejecting unauthenticated client: %s", exc)
             self._record_handshake_error(f"authentication failed: {exc}")
             await ws.close(code=1008, reason="authentication failed")
-            return False
-        return True
+            return None
+        return peer_nonce
+
+    @staticmethod
+    def _check_hello(body: Any, challenge: str) -> str:
+        """The peer's nonce from a hello that answers ``challenge``."""
+        answer = body.get("challenge") if isinstance(body, dict) else None
+        if not isinstance(answer, str):
+            raise ProtocolError(
+                "hello answers no challenge (extension older than this daemon? "
+                "update and reload it)"
+            )
+        if not hmac.compare_digest(answer.encode("utf-8"), challenge.encode("utf-8")):
+            raise ProtocolError("hello answers another connection's challenge")
+        peer_nonce = body.get("clientNonce")
+        if not isinstance(peer_nonce, str) or not 16 <= len(peer_nonce) <= 128:
+            raise ProtocolError("hello carries no usable clientNonce")
+        return peer_nonce
 
     async def _handle_client(self, ws: ServerConnection) -> None:
         # Bound concurrent PRE-AUTH handshakes: refuse before the hello wait / any
@@ -306,13 +341,13 @@ class Bridge:
             return
         self._pending_handshakes += 1
         try:
-            authenticated = await self._authenticate_client(ws)
+            peer_nonce = await self._authenticate_client(ws)
         finally:
             # Success moves the peer to the single-client slot below; failure
             # closed it; a never-hello peer frees its slot on timeout. Decrement
             # exactly once here so a flood can't permanently wedge the cap.
             self._pending_handshakes -= 1
-        if not authenticated:
+        if peer_nonce is None:
             return
 
         # Only one client at a time. If another is already attached, drop the
@@ -329,7 +364,8 @@ class Bridge:
 
         log.info("ws: client attached from %s", ws.remote_address)
         try:
-            ack = self._signer.sign(Envelope(type="hello_ack", body=self._hello_ack_body()))
+            ack_body = {**self._hello_ack_body(), "clientNonce": peer_nonce}
+            ack = self._signer.sign(Envelope(type="hello_ack", body=ack_body))
             await self._send_raw(ws, ack)
             await self._read_loop(ws)
         except websockets.ConnectionClosed:
@@ -398,8 +434,6 @@ class Bridge:
 
     @staticmethod
     def _parse_json(raw: str) -> dict[str, Any]:
-        import json
-
         try:
             parsed = json.loads(raw)
         except (ValueError, RecursionError) as exc:
@@ -413,8 +447,6 @@ class Bridge:
         return parsed
 
     async def _send_raw(self, ws: ServerConnection, env: dict[str, Any]) -> None:
-        import json
-
         async with self._send_lock:
             await ws.send(json.dumps(env, separators=(",", ":")))
 

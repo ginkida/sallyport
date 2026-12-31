@@ -31,6 +31,7 @@ from sallyport_daemon.protocol import Envelope, Signer
 pytestmark = pytest.mark.asyncio
 
 SECRET = bytes(32)
+CLIENT_NONCE = "Y2xpZW50LW5vbmNlLTEyMw=="
 
 
 def _free_port() -> int:
@@ -119,10 +120,22 @@ class FakeExtension:
             raw = raw.decode()
         return self.signer.verify(json.loads(raw))
 
-    async def handshake(self) -> None:
-        await self.send("hello", {"extensionVersion": "test"})
+    async def recv_challenge(self) -> str:
+        frame = json.loads(await self.ws.recv())
+        assert set(frame) == {"v", "type", "nonce"}
+        assert frame["type"] == "challenge"
+        return str(frame["nonce"])
+
+    async def handshake(self) -> Envelope:
+        challenge = await self.recv_challenge()
+        await self.send(
+            "hello",
+            {"extensionVersion": "test", "challenge": challenge, "clientNonce": CLIENT_NONCE},
+        )
         ack = await self.recv()
         assert ack.type == "hello_ack"
+        assert ack.body["clientNonce"] == CLIENT_NONCE
+        return ack
 
 
 async def test_hello_handshake(harness: BridgeHarness) -> None:
@@ -139,10 +152,12 @@ async def test_hello_ack_reports_standalone_mode_by_default(harness: BridgeHarne
     mitigation)."""
     ext = await FakeExtension.connect(harness.url)
     try:
-        await ext.send("hello", {"extensionVersion": "test"})
-        ack = await ext.recv()
-        assert ack.type == "hello_ack"
-        assert ack.body == {"broker": False, "boot": harness.bridge._boot_id}  # noqa: SLF001
+        ack = await ext.handshake()
+        assert ack.body == {
+            "broker": False,
+            "boot": harness.bridge._boot_id,  # noqa: SLF001
+            "clientNonce": CLIENT_NONCE,
+        }
     finally:
         await ext.close()
 
@@ -155,13 +170,84 @@ async def test_hello_ack_reports_broker_mode() -> None:
     await h.start()
     ext = await FakeExtension.connect(h.url)
     try:
-        await ext.send("hello", {"extensionVersion": "test"})
-        ack = await ext.recv()
-        assert ack.type == "hello_ack"
-        assert ack.body == {"broker": True, "boot": h.bridge._boot_id}  # noqa: SLF001
+        ack = await ext.handshake()
+        assert ack.body == {
+            "broker": True,
+            "boot": h.bridge._boot_id,  # noqa: SLF001
+            "clientNonce": CLIENT_NONCE,
+        }
     finally:
         await ext.close()
         await h.stop()
+
+
+async def _refused(ws: ClientConnection) -> None:
+    with pytest.raises(websockets.ConnectionClosed) as exc_info:
+        await asyncio.wait_for(ws.recv(), timeout=2.0)
+    rcvd = exc_info.value.rcvd
+    assert rcvd is not None
+    assert rcvd.code == 1008
+
+
+async def test_recorded_hello_is_refused_by_a_new_daemon() -> None:
+    """A process holding the port while no daemon runs is handed a signed hello
+    by the extension's own reconnects. Presented to the daemon that starts next
+    (whose nonce cache is empty) it must not take the extension slot."""
+    signer = Signer(SECRET)
+    for body in (
+        {"extensionVersion": "test"},
+        {"extensionVersion": "test", "challenge": "c3F1YXR0ZXI=", "clientNonce": CLIENT_NONCE},
+    ):
+        recorded = json.dumps(signer.sign(Envelope(type="hello", body=body)))
+        h = BridgeHarness()
+        await h.start()
+        try:
+            ws = await websockets.connect(h.url)
+            await ws.recv()  # the challenge the recording cannot answer
+            await ws.send(recorded)
+            await _refused(ws)
+            assert not h.bridge.connected
+            # The slot is still the real extension's.
+            ext = await FakeExtension.connect(h.url)
+            await ext.handshake()
+            await ext.close()
+        finally:
+            await h.stop()
+
+
+async def test_hello_is_bound_to_its_own_connection(harness: BridgeHarness) -> None:
+    """The same daemon, two connections: a hello answering the first one's
+    challenge is worth nothing on the second."""
+    first = await FakeExtension.connect(harness.url)
+    second = await FakeExtension.connect(harness.url)
+    try:
+        challenge = await first.recv_challenge()
+        assert await second.recv_challenge() != challenge
+        await second.send("hello", {"challenge": challenge, "clientNonce": CLIENT_NONCE})
+        await _refused(second.ws)
+    finally:
+        await first.close()
+        await second.close()
+
+
+async def test_hello_without_a_challenge_names_the_outdated_extension(
+    harness: BridgeHarness,
+) -> None:
+    ext = await FakeExtension.connect(harness.url)
+    await ext.recv_challenge()
+    await ext.send("hello", {"extensionVersion": "0.28.0"})
+    await _refused(ext.ws)
+    error = harness.bridge._last_handshake_error  # noqa: SLF001
+    assert error is not None
+    assert "extension older than this daemon" in error
+
+
+async def test_hello_without_a_client_nonce_is_refused(harness: BridgeHarness) -> None:
+    """No nonce, nothing for the ack to prove: such a peer could not tell this
+    daemon from a replayed ack."""
+    ext = await FakeExtension.connect(harness.url)
+    await ext.send("hello", {"challenge": await ext.recv_challenge(), "clientNonce": "short"})
+    await _refused(ext.ws)
 
 
 async def test_tool_call_roundtrip(harness: BridgeHarness) -> None:
@@ -217,7 +303,7 @@ async def test_unauthenticated_frame_is_dropped(harness: BridgeHarness) -> None:
         await ext.handshake()
         # Send a bogus signed envelope (right shape, wrong mac).
         bogus = {
-            "v": 1,
+            "v": 2,
             "ts": 1700000000,
             "nonce": "x" * 22 + "==",
             "type": "tool_call",
@@ -260,6 +346,7 @@ async def test_silent_client_is_closed_after_hello_timeout() -> None:
     await h.start()
     try:
         ws = await websockets.connect(h.url)
+        await ws.recv()  # the challenge
         # Never send hello — the server must hang up, not wait forever.
         with pytest.raises(websockets.ConnectionClosed) as exc_info:
             await asyncio.wait_for(ws.recv(), timeout=2.0)
@@ -345,7 +432,9 @@ async def test_chrome_extension_origin_is_accepted(harness: BridgeHarness) -> No
 async def test_wrong_secret_hello_is_rejected(harness: BridgeHarness) -> None:
     ws = await websockets.connect(harness.url)
     bad_signer = Signer(b"\x11" * 32)
-    env = bad_signer.sign(Envelope(type="hello", body={"extensionVersion": "evil"}))
+    challenge = json.loads(await ws.recv())["nonce"]
+    body = {"extensionVersion": "evil", "challenge": challenge, "clientNonce": CLIENT_NONCE}
+    env = bad_signer.sign(Envelope(type="hello", body=body))
     await ws.send(json.dumps(env, separators=(",", ":")))
     with pytest.raises(websockets.ConnectionClosed) as exc_info:
         await ws.recv()
@@ -357,6 +446,7 @@ async def test_wrong_secret_hello_is_rejected(harness: BridgeHarness) -> None:
 async def test_first_frame_must_be_hello(harness: BridgeHarness) -> None:
     """Even a correctly signed non-hello first frame must not attach."""
     ext = await FakeExtension.connect(harness.url)
+    await ext.recv_challenge()
     await ext.send("pong", {})
     with pytest.raises(websockets.ConnectionClosed) as exc_info:
         await ext.ws.recv()
@@ -367,6 +457,7 @@ async def test_first_frame_must_be_hello(harness: BridgeHarness) -> None:
 
 async def test_garbage_first_frame_does_not_claim_slot(harness: BridgeHarness) -> None:
     ws = await websockets.connect(harness.url)
+    await ws.recv()  # the challenge
     await ws.send("definitely not json")
     with pytest.raises(websockets.ConnectionClosed):
         await ws.recv()
@@ -707,6 +798,7 @@ async def test_deeply_nested_frame_is_skipped(harness: BridgeHarness) -> None:
 
 async def test_deeply_nested_first_frame_is_rejected_cleanly(harness: BridgeHarness) -> None:
     ws = await websockets.connect(harness.url)
+    await ws.recv()  # the challenge
     await ws.send("[" * 3000 + "]" * 3000)
     with pytest.raises(websockets.ConnectionClosed):
         await ws.recv()
@@ -727,7 +819,7 @@ async def test_frame_without_body_is_skipped(harness: BridgeHarness) -> None:
     try:
         await ext.handshake()
         bodyless = {
-            "v": 1,
+            "v": 2,
             "ts": int(_time.time()),
             "nonce": "bodyless-nonce",
             "type": "tool_result",
@@ -943,7 +1035,7 @@ async def test_status_file_records_no_hello_timeout(tmp_path: Any) -> None:
         ws = await websockets.connect(h.url)
         # Never send hello — the daemon hangs up and records why.
         with contextlib.suppress(Exception):
-            await asyncio.wait_for(ws.recv(), timeout=2.0)
+            await asyncio.wait_for(ws.wait_closed(), timeout=2.0)
         data = await _await_status(spath, lambda d: bool(d.get("lastHandshakeError")))
         assert "no signed hello" in data["lastHandshakeError"]
     finally:

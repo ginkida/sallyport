@@ -5,8 +5,13 @@
 // where `mac = HMAC-SHA256(secret, canonical_json({v, ts, nonce, type, id, body}))`
 // encoded as base64. Both sides verify mac, reject if ts is older than
 // MAX_CLOCK_SKEW_S, and reject if nonce has been seen recently.
+//
+// One frame is not an envelope: the daemon opens every connection with an
+// unsigned `{ v, type: "challenge", nonce }`. The hello must carry that nonce
+// back under its MAC and the hello_ack must carry the hello's `clientNonce`
+// back under its own, so neither can be a recording from another connection.
 
-export const PROTOCOL_VERSION = 1;
+export const PROTOCOL_VERSION = 2;
 export const MAX_CLOCK_SKEW_S = 30;
 export const NONCE_CACHE_SIZE = 4096;
 
@@ -20,10 +25,20 @@ export type ToolResultBody =
 
 export type HelloBody = {
   extensionVersion: string;
+  /** The nonce of the daemon's challenge on this connection. */
+  challenge: string;
+  /** Ours, for the hello_ack to echo. */
+  clientNonce: string;
+};
+
+export type HelloAckBody = {
+  clientNonce: string;
+  broker?: boolean;
+  boot?: string;
 };
 
 export type EnvelopeIn =
-  | { type: 'hello_ack'; body: Record<string, never> }
+  | { type: 'hello_ack'; body: HelloAckBody }
   | { type: 'ping'; body: Record<string, never> }
   | { type: 'pong'; body: Record<string, never> }
   | { type: 'tool_call'; id: string; body: ToolCallBody };
