@@ -6,6 +6,8 @@ uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.29.0] — 2027-01-01
+
 **Update the daemon and the extension together.** The handshake changed (below),
 so this is wire protocol 2: an old one of either does not connect to a new one of
 the other, and says so in the popup and in `doctor`.
@@ -57,6 +59,8 @@ the other, and says so in the popup and in `doctor`.
   and no longer repeats old ones when Chrome restarts the extension's worker.
 - After such a restart the tab limit still closes the least recently used tab.
 - Two settings changed at the same moment are both kept.
+- `find` answers "not found, out of time" instead of failing when the call's time
+  runs out between two polls.
 - A call whose time ran out while the page was busy no longer acts afterwards,
   when its caller has already been told that it failed.
 - `send_keys` says how many keys were sent when it stops part-way, and
@@ -3386,7 +3390,8 @@ client) and Chrome, end-to-end tested on a real page.
   state wasn't exactly `connected`; now visible in any "paired & not paused"
   state, with dynamic helper text.
 
-[Unreleased]: https://github.com/ginkida/sallyport/compare/v0.28.0...HEAD
+[Unreleased]: https://github.com/ginkida/sallyport/compare/v0.29.0...HEAD
+[0.29.0]: https://github.com/ginkida/sallyport/compare/v0.28.0...v0.29.0
 [0.28.0]: https://github.com/ginkida/sallyport/compare/v0.27.0...v0.28.0
 [0.27.0]: https://github.com/ginkida/sallyport/compare/v0.26.1...v0.27.0
 [0.26.1]: https://github.com/ginkida/sallyport/compare/v0.26.0...v0.26.1
