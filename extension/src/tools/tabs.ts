@@ -27,6 +27,8 @@ import {
   filterTabsToOwned,
   getEpoch,
   isBrokerMode,
+  beginAction,
+  endAction,
   mintEpoch,
 } from './ownership.js';
 import { persistEpochs, reapAgentTabs } from './ownership-store.js';
@@ -39,7 +41,7 @@ import {
   type Disarmed,
 } from './quiet-leave.js';
 import { createAgentTab } from './agent-window.js';
-import type { Tool } from './types.js';
+import type { Tool, ToolContext, ToolResult } from './types.js';
 
 /** Open a fresh tab loading `url`. In broker mode it goes into the calling
  * session's dedicated, non-focused agent window (no focus theft, kept out of
@@ -49,10 +51,10 @@ import type { Tool } from './types.js';
  * Broker mode reaps first (`maxAgentTabs`): this is the ONE path that grows the
  * agent-tab population, so it is where the bound belongs. Standalone creates no
  * owned tabs at all, so there is nothing there to reap. */
-async function openTab(url: string, session?: string): Promise<chrome.tabs.Tab> {
+async function openTab(url: string, group?: string): Promise<chrome.tabs.Tab> {
   if (!isBrokerMode()) return chrome.tabs.create({ url, active: true });
-  await reapAgentTabs(session);
-  return createAgentTab(url, session);
+  await reapAgentTabs(group);
+  return createAgentTab(url, group);
 }
 
 /** `attach()`, but a failure (most commonly `attach_debugger_conflict` — the
@@ -247,6 +249,24 @@ export function isBlankTarget(url: string | undefined): boolean {
 }
 
 export const navigate: Tool = async (args, ctx) => {
+  // A tab this call creates is not in its arguments, so `runTool` cannot
+  // bracket the action on it: a popup of the loading page is this call's.
+  let created: number | undefined;
+  try {
+    return await navigateTab(args, ctx, (tabId) => {
+      created = tabId;
+      beginAction(tabId);
+    });
+  } finally {
+    if (created !== undefined) endAction(created);
+  }
+};
+
+async function navigateTab(
+  args: Record<string, unknown>,
+  ctx: ToolContext | undefined,
+  onCreated: (tabId: number) => void,
+): Promise<ToolResult> {
   const url = String(args.url || '');
   if (!url) throw new BridgeError('bad_args', 'navigate: url required');
   try {
@@ -274,7 +294,7 @@ export const navigate: Tool = async (args, ctx) => {
   const earlySpec = canMatchWhileLoading(waitSpec) ? waitSpec : null;
   let leaving: string | null = null;
   if (createOwn) {
-    tab = await openTab(url, ctx?.client);
+    tab = await openTab(url, ctx?.group);
     created = true;
     // Attach right away so any capture opted into (console/network/dialog)
     // is live for the page's OWN load, not just from the next tool call —
@@ -292,7 +312,7 @@ export const navigate: Tool = async (args, ctx) => {
     if (current.startsWith('chrome://') || current.startsWith('edge://')) {
       // Browser-internal page: can't navigate it in place, and there is no
       // user content to lose — open the target in a fresh tab instead.
-      tab = await openTab(url, ctx?.client);
+      tab = await openTab(url, ctx?.group);
       created = true;
       await bestEffortAttach(tab.id!, ctx?.startedAt);
     } else {
@@ -342,8 +362,11 @@ export const navigate: Tool = async (args, ctx) => {
   // its own agent, whom the `timeout` hint then told to retry (another tab).
   let epoch: string | undefined;
   if (isBrokerMode()) {
-    epoch = created ? mintEpoch(tab.id!, ctx?.client) : getEpoch(tab.id!);
-    if (created) await persistEpochs();
+    epoch = created ? mintEpoch(tab.id!, ctx?.client, ctx?.group) : getEpoch(tab.id!);
+    if (created) {
+      onCreated(tab.id!);
+      await persistEpochs();
+    }
   }
   let loaded = true;
   let match: LoadMatch | null = null;
@@ -445,7 +468,7 @@ export const navigate: Tool = async (args, ctx) => {
       ...(observed ? { observed } : {}),
     },
   };
-};
+}
 
 export const closeTab: Tool = async (args) => {
   const tabId = typeof args.tabId === 'number' ? args.tabId : null;

@@ -19,6 +19,7 @@ import { getSettings } from '../storage.js';
 import {
   agentTabInfo,
   dropEpoch,
+  getEpoch,
   hydrateEpochs,
   planEviction,
   reconcileEpochs,
@@ -110,20 +111,25 @@ const EVICT_DEADLINE_MS = 2000;
  * keeps its epoch, so it stays visible to the popup's "Agent tabs" sweep —
  * dropping it there would strand it open, attached, and unreachable by every
  * path that could have tidied it. */
-export async function reapAgentTabs(session?: string): Promise<number[]> {
+export async function reapAgentTabs(group?: string): Promise<number[]> {
   let doomed: number[] = [];
   try {
     const { maxAgentTabs } = await getSettings();
-    doomed = planEviction(agentTabInfo(), maxAgentTabs, session);
+    doomed = planEviction(agentTabInfo(), maxAgentTabs, group);
   } catch {
     return []; // settings unreadable — never block a create over housekeeping
   }
   if (doomed.length === 0) return [];
 
   const closed: number[] = [];
+  const candidates = doomed.map((tabId) => ({ tabId, epoch: getEpoch(tabId) }));
   const targets = await pageTargets();
   await Promise.all(
-    doomed.map(async (tabId) => {
+    candidates.map(async ({ tabId, epoch }) => {
+      // A tab id can change hands across the lookup. Only close the target
+      // from this snapshot while it still belongs to the selected tab.
+      const changed = () => getEpoch(tabId) !== epoch;
+      if (!epoch || changed() || !targets.has(tabId)) return;
       let timer: ReturnType<typeof setTimeout> | undefined;
       const deadline = new Promise<'timeout'>((resolve) => {
         timer = setTimeout(() => resolve('timeout'), EVICT_DEADLINE_MS);
@@ -135,14 +141,14 @@ export async function reapAgentTabs(session?: string): Promise<number[]> {
           // (quiet-leave.ts). Housekeeping never pays for itself with focus
           // theft — a tab that cannot go quietly is kept, not removed with a
           // prompt (and nothing is left running that could raise one later).
-          closeAgentTab(tabId, { quietOnly: true, targets }).then((outcome) =>
+          closeAgentTab(tabId, { quietOnly: true, targets, unless: changed }).then((outcome) =>
             outcome === 'quiet' ? ('closed' as const) : ('kept' as const),
           ),
           deadline,
         ]);
         if (outcome === 'closed') {
           closed.push(tabId);
-          dropEpoch(tabId);
+          if (!changed()) dropEpoch(tabId);
         }
       } catch {
         // already gone, or refused — leave the epoch so the popup can sweep it

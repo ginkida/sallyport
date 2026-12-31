@@ -14,10 +14,9 @@
  *  - BOUNDED: a per-tab ring of ≤50 entries × ≤1024-char text (#6 fine);
  *  - PER-TAB + CLEARED on `tabs.onRemoved`/`debugger.onDetach` (#7 untouched —
  *    no refs);
- *  - ORIGIN-TAGGED: each entry records the producing script's origin (from the
- *    event stack trace, NOT the tab's current URL — a tab can navigate
- *    cross-origin while buffering), and `console_tail` filters reads to the
- *    allowlist (#3), fail-closed on an unknown origin.
+ *  - ORIGIN-TAGGED: Chrome names the execution context that logged the entry.
+ *    Script URLs (including sourceURL) are page-controlled. Unknown contexts
+ *    are dropped and `console_tail` filters reads to the allowlist (#3).
  *
  * The pure helpers (origin extraction, entry shaping, ring trim, origin filter)
  * are `chrome.*`-free so vitest drives them directly; the thin event wiring is
@@ -34,8 +33,7 @@ export interface ConsoleEntry {
   ts: number;
   level: ConsoleLevel;
   text: string;
-  /** Origin of the script that produced the entry, or null when it could not
-   * be determined (opaque/non-http) — null entries are dropped at read time. */
+  /** Origin of the execution context that produced the entry. */
   origin: string | null;
 }
 
@@ -48,7 +46,7 @@ const DEFAULT_CONSOLE_LIMIT = 50;
 // error). Uncaught exceptions arrive as a separate event and are always kept.
 const KEPT_CONSOLE_TYPES = new Set(['error', 'warning', 'assert']);
 
-/** Extract the origin from a stack-frame URL. Returns null on anything that
+/** Normalise a browser-supplied origin or frame URL. Returns null on anything that
  * isn't a real http(s)/extension origin (empty, malformed, or an opaque
  * `null`-origin scheme like data:/about:) — callers treat null as "unknown"
  * and drop it. Pure. */
@@ -69,24 +67,17 @@ interface RemoteObjectLike {
   type?: string;
 }
 
-interface StackTraceLike {
-  callFrames?: Array<{ url?: string }>;
-}
-
 export interface ConsoleEventParams {
   type?: string;
+  timestamp?: number;
   args?: RemoteObjectLike[];
-  stackTrace?: StackTraceLike;
+  context?: { id: number; origin: string };
+  executionContextId?: number;
   exceptionDetails?: {
     text?: string;
-    url?: string;
+    executionContextId?: number;
     exception?: { description?: string };
-    stackTrace?: StackTraceLike;
   };
-}
-
-function topFrameUrl(stack: StackTraceLike | undefined): string | undefined {
-  return stack?.callFrames?.[0]?.url;
 }
 
 function clip(s: string): string {
@@ -110,11 +101,17 @@ export function shapeConsoleEntry(
   method: string,
   params: ConsoleEventParams,
   ts: number,
+  origins: ReadonlyMap<number, string>,
 ): ConsoleEntry | null {
+  const id =
+    method === 'Runtime.exceptionThrown'
+      ? params.exceptionDetails?.executionContextId
+      : params.executionContextId;
+  const origin = id === undefined ? undefined : origins.get(id);
+  if (!origin) return null;
   if (method === 'Runtime.exceptionThrown') {
     const det = params.exceptionDetails ?? {};
     const text = clip(String(det.exception?.description ?? det.text ?? 'uncaught exception'));
-    const origin = originFromStackUrl(topFrameUrl(det.stackTrace) ?? det.url);
     return { ts, level: 'error', text, origin };
   }
   if (method === 'Runtime.consoleAPICalled') {
@@ -123,7 +120,6 @@ export function shapeConsoleEntry(
     const level: ConsoleLevel = type === 'warning' ? 'warning' : 'error';
     const args = Array.isArray(params.args) ? params.args : [];
     const text = clip(args.map(remoteObjectToText).join(' ').trim());
-    const origin = originFromStackUrl(topFrameUrl(params.stackTrace));
     return { ts, level, text, origin };
   }
   return null;
@@ -161,9 +157,9 @@ export function parseConsoleLimit(raw: unknown): number {
 // --- chrome-bound state + wiring -------------------------------------------
 
 const buffers = new Map<number, ConsoleEntry[]>();
-// A fresh token per attachment keeps a late enable failure from clearing a
-// newer capture on the same tab after detach/re-attach.
-const enabledTabs = new Map<number, symbol>();
+// Context ids are local to the debugger session. A fresh map per attachment
+// also keeps a late enable failure from clearing a newer capture.
+const enabledTabs = new Map<number, { since: number; origins: Map<number, string> }>();
 // Tabs whose CURRENT attachment has already been revoked by
 // releaseConsoleCapture — once per attachment, not once per call. Forgotten in
 // clearConsole (detach, tab close), so a new attachment, or this one after a
@@ -189,10 +185,43 @@ export function setConsoleCaptureAllowed(allowed: boolean): void {
 // there is true for DevTools too, and a tab we then believed enabled would
 // never get its Runtime.enable. "Capture starts at first attach" therefore
 // means first attach per worker lifetime.
-function onDebuggerEvent(source: { tabId?: number }, method: string, params?: unknown): void {
-  if (source.tabId === undefined || !enabledTabs.has(source.tabId)) return;
+function onDebuggerEvent(
+  source: chrome.debugger.DebuggerSession,
+  method: string,
+  params?: unknown,
+): void {
+  // Only the root session is Runtime-enabled here. A temporary child session
+  // can reuse the same numeric ids.
+  if (source.tabId === undefined || source.sessionId !== undefined) return;
+  const capture = enabledTabs.get(source.tabId);
+  if (!capture) return;
+  const { origins, since } = capture;
+  const p = (params ?? {}) as ConsoleEventParams;
+  if (method === 'Runtime.executionContextCreated') {
+    const ctx = p.context;
+    if (ctx && Number.isInteger(ctx.id)) {
+      const origin = originFromStackUrl(ctx.origin);
+      if (origin) origins.set(ctx.id, origin);
+      else origins.delete(ctx.id);
+    }
+    return;
+  }
+  if (method === 'Runtime.executionContextDestroyed' && p.executionContextId !== undefined) {
+    origins.delete(p.executionContextId);
+    return;
+  }
+  if (method === 'Runtime.executionContextsCleared') {
+    origins.clear();
+    return;
+  }
   if (method !== 'Runtime.consoleAPICalled' && method !== 'Runtime.exceptionThrown') return;
-  const entry = shapeConsoleEntry(method, (params ?? {}) as ConsoleEventParams, Date.now());
+  // Runtime.enable replays Chrome's history, including on a worker restart.
+  // CDP timestamps are milliseconds since the epoch, including fractions.
+  const ts = p.timestamp;
+  if (typeof ts !== 'number' || !Number.isFinite(ts)) return;
+  // A clock corrected backwards must not silence the capture.
+  if (ts < since && Date.now() >= since) return;
+  const entry = shapeConsoleEntry(method, p, ts, origins);
   if (!entry) return;
   const buf = buffers.get(source.tabId) ?? [];
   pushCapped(buf, entry, CONSOLE_MAX_ENTRIES);
@@ -210,10 +239,11 @@ if (typeof chrome !== 'undefined' && chrome.debugger?.onEvent) {
  * per tab. Called from `attach()` ONLY when the captureConsole setting is on.
  * Uses `chrome.debugger.sendCommand` directly to avoid an import cycle with
  * cdp.ts. Best-effort: a failure drops the flag so a later attach retries and
- * never breaks the tool call. */
-export async function ensureConsoleCapture(tabId: number): Promise<void> {
+ * never breaks the tool call. `since` is when the attach began: a new page can
+ * log while the attach is still being set up. */
+export async function ensureConsoleCapture(tabId: number, since = Date.now()): Promise<void> {
   if (!captureAllowed || enabledTabs.has(tabId)) return;
-  const generation = Symbol();
+  const generation = { since, origins: new Map<number, string>() };
   enabledTabs.set(tabId, generation);
   revokedTabs.delete(tabId);
   try {

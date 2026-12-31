@@ -34,7 +34,20 @@ _ERROR_HINTS: Mapping[str, str] = MappingProxyType(
             "(a redirect, an SSO bounce, an off-site link) — navigate back to an "
             "allowlisted page instead of asking to widen the allowlist. Otherwise the user "
             "must add it in the extension popup (Allowlist tab); list_tabs shows which "
-            "tabs you can already drive."
+            "tabs you can already drive. If the message names a frame inside the page, the "
+            "page itself is fine: that input would have landed in an embedded site that is "
+            "not allowed (a payment form, a widget) — leave that part to the user."
+        ),
+        "page_navigating": (
+            "retryable=yes; the tab is on its way to another page (or busy) and did not "
+            "answer in time. The message says what was held back; if the call could have "
+            "acted before that (a double click, several keys), check the page first. Retry "
+            "the same call once it has loaded, or navigate elsewhere if it never does."
+        ),
+        "page_changed": (
+            "retryable=yes; the page kept navigating while it was being read, so nothing "
+            "reliable came back — wait_for something on the page you expect, then retry. If "
+            "it was evaluate or fetch_in_page, check first whether it took effect."
         ),
         "evaluate_not_allowed": (
             "retryable=no; this domain hasn't enabled evaluate — prefer the structured "

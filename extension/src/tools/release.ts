@@ -70,8 +70,8 @@ export function parseReleaseEntries(raw: unknown): ReleaseEntry[] {
  * the daemon's registry can outlive a browser restart, and our epoch map cannot
  * (it lives in `chrome.storage.session`). Without this check a disconnecting
  * client could close a live tab belonging to a DIFFERENT session that now holds
- * the same id. Fail-closed: no recorded epoch on either side means hand back,
- * never close. This is the same question `confirmEpoch` answers for ordinary
+ * the same id. An unverified release must not even detach the new owner's
+ * debugger. This is the same question `confirmEpoch` answers for ordinary
  * tool calls, which cannot cover this one because it carries an array. */
 export function mayClose(entry: ReleaseEntry, minted: string | undefined): boolean {
   return typeof entry.epoch === 'string' && minted === entry.epoch;
@@ -95,10 +95,9 @@ async function releaseOne(
 ): Promise<{ released: boolean; closed: boolean; dropped: boolean }> {
   const { tabId } = entry;
   const minted = getEpoch(tabId);
-  // Defence in depth: only ever touch a tab WE created. Only agent-created
-  // tabs have a recorded epoch, so this is exactly the right filter — and it
-  // is fail-closed.
-  if (minted === undefined) return { released: false, closed: false, dropped: false };
+  const skipped = { released: false, closed: false, dropped: false };
+  if (!mayClose(entry, minted)) return skipped;
+  const changed = () => getEpoch(tabId) !== minted;
   // "Human" is the recorded mark OR the tab being in front of a person right
   // now (active tab of the focused window): someone can read or type in a tab
   // without producing the events the mark is built from, and the mark itself
@@ -106,7 +105,8 @@ async function releaseOne(
   const human = agentTabRecord(tabId)?.human === true || (!keep && (await inFrontOfHuman(tabId)));
   const action = releaseAction(keep, human);
 
-  if (action === 'close' && mayClose(entry, minted)) {
+  if (changed()) return skipped;
+  if (action === 'close' && targets?.has(tabId)) {
     // QUIETLY OR NOT AT ALL (`quietOnly`), like the reaper: without the tab's
     // beforeunload prompt, which Chrome would show by raising this agent
     // window over the human's work and which would hold this release until
@@ -117,15 +117,17 @@ async function releaseOne(
     // is KEPT and handed back below. Housekeeping never destroys a tab with
     // the plain removal: that is the one path with no such re-check.
     try {
-      if ((await closeAgentTab(tabId, { quietOnly: true, targets })) === 'quiet') {
-        return { released: true, closed: true, dropped: dropEpoch(tabId) };
+      if ((await closeAgentTab(tabId, { quietOnly: true, targets, unless: changed })) === 'quiet') {
+        return { released: true, closed: true, dropped: !changed() && dropEpoch(tabId) };
       }
     } catch {
       // already gone — the hand-back below is a no-op on it
     }
   }
 
-  await detach(tabId);
+  if (changed()) return skipped;
+  await detach(tabId, { unless: changed });
+  if (changed()) return skipped;
   try {
     // The human owns it now; a tab that keeps agent-imposed mute would be a
     // confusing thing to inherit.
@@ -145,7 +147,7 @@ async function releaseOne(
   // reaper should take when a later session needs room (`planEviction`). Not a
   // close — the human may still want it, and if they so much as look at it the
   // reaper stops considering it for good.
-  const dropped = markOrphanedTab(tabId);
+  const dropped = !changed() && markOrphanedTab(tabId);
   return { released: true, closed: false, dropped };
 }
 

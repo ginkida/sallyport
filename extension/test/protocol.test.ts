@@ -24,7 +24,7 @@ describe('canonicalJson', () => {
     // produce these bytes byte-for-byte. If you change this string, change
     // the Python test too.
     const env = {
-      v: 1,
+      v: 2,
       ts: 1700000000,
       nonce: 'AAAAAAAAAAAAAAAAAAAAAA==',
       type: 'tool_call',
@@ -34,7 +34,7 @@ describe('canonicalJson', () => {
     const expected =
       '{"body":{"args":{"url":"https://example.com/"},"name":"navigate"},' +
       '"id":"req1","nonce":"AAAAAAAAAAAAAAAAAAAAAA==","ts":1700000000,' +
-      '"type":"tool_call","v":1}';
+      '"type":"tool_call","v":2}';
     expect(canonicalJson(env)).toBe(expected);
   });
 

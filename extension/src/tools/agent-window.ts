@@ -6,12 +6,11 @@
  * human may drag a tab out — so this is pure presentation; the daemon's
  * `(clientId,tabId,epoch)` registry is unaffected.
  *
- * ONE WINDOW PER SESSION, keyed by the session's cosmetic label. With several
+ * ONE WINDOW PER SESSION, keyed by the broker's connection group. With several
  * agents driving one browser, a single shared window interleaves everyone's
  * tabs into an unreadable strip; per-session windows make "what is this agent
  * doing" and "close everything that session left behind" answerable at a
- * glance. Sessions without a label (or standalone) share one unlabelled window,
- * which is exactly the previous behaviour.
+ * glance. A broker without groups uses the shared window.
  *
  * These windows are ORDINARY windows in the human's own profile — same cookie
  * jar, same logins, same everything. An agent working on a site the human is
@@ -29,7 +28,7 @@
 import { BridgeError } from './errors.js';
 
 const WIN_KEY = 'sallyport_agent_windows';
-/** Session label → window id. The empty string is the unlabelled/shared slot. */
+/** Connection group → window id. The empty string is the shared slot. */
 let windowBySession = new Map<string, number>();
 /** Window id → when we created it. Memory-only and deliberately so: it exists
  * to discount a focus event caused by our OWN create, and after a service
@@ -246,6 +245,18 @@ export async function createAgentTab(url: string, session?: string): Promise<chr
 export async function agentWindowIds(): Promise<Set<number>> {
   await loadWindows();
   return new Set(windowBySession.values());
+}
+
+/** Each new connection has a fresh key, so a later session will never look
+ * up a closed window and prune its record for us. */
+export async function forgetAgentWindow(windowId: number): Promise<void> {
+  await loadWindows();
+  for (const [group, id] of windowBySession) {
+    if (id !== windowId) continue;
+    windowBySession.delete(group);
+    await persistWindows();
+    return;
+  }
 }
 
 /** Did WE create this window in the last `graceMs`?

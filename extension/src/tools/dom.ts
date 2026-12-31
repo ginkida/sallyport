@@ -1,8 +1,14 @@
 import { boundedProbe, raceDeadline } from './budget.js';
 import { attach, CALL_GROUP, cdp } from './cdp.js';
-import { pageFrameOrigins } from './frames.js';
+import { readDocument } from './document-gate.js';
+import { FRAME_OWNER_TAGS, frameGateUrl, pageFrameOrigins, type FrameTreeNode } from './frames.js';
 import { BridgeError, staleRefError } from './errors.js';
-import { ensureAllowed } from './gates.js';
+import {
+  awaitSettledTab,
+  ensureAllowed,
+  ensureDocumentAllowed,
+  ensureStillAllowed,
+} from './gates.js';
 import { parseObserve, runObserve } from './observe.js';
 import { parseWaitFor, runEmbeddedWait } from './poll.js';
 import { capText, parseMaxChars, parseOffset, READ_TEXT_FN } from './text.js';
@@ -90,7 +96,6 @@ export async function targetIsPasswordField(tabId: number, objectId: string): Pr
 // the insert is detected (`focus_moved`), not prevented; a page capture
 // listener registered first can stopImmediatePropagation before ours runs.
 
-const FRAME_OWNER_TAGS = new Set(['IFRAME', 'FRAME', 'OBJECT', 'EMBED', 'FENCEDFRAME', 'PORTAL']);
 const FILL_GUARD_GROUP = 'sallyport-fill-guard';
 const FILL_WORLD = 'sallyport-fill';
 
@@ -157,11 +162,6 @@ async function resolveIsolated(
   return object.objectId;
 }
 
-type FrameTreeNode = {
-  frame?: { id?: unknown; url?: unknown; securityOrigin?: unknown };
-  childFrames?: FrameTreeNode[];
-};
-
 async function frameTree(tabId: number): Promise<FrameTreeNode> {
   const out = await cdp<{ frameTree?: FrameTreeNode }>(tabId, 'Page.getFrameTree');
   if (!out.frameTree) {
@@ -176,34 +176,6 @@ async function mainFrameId(tabId: number): Promise<string> {
     throw new BridgeError('focus_probe_failed', 'fill: could not identify the page frame');
   }
   return id;
-}
-
-/** The url to allowlist-check a frame by: its own http(s) url; else (about:blank,
- * srcdoc — the usual editor frame) the url of its parent when the parent has the
- * origin the frame inherited — so a path-pinned entry (`https://x.com/app/*`)
- * still admits an editor on `/app/edit` — else that origin. Opaque → null. Pure. */
-export function frameGateUrl(tree: FrameTreeNode, frameId: string): string | null {
-  const stack: Array<[FrameTreeNode, FrameTreeNode | null]> = [[tree, null]];
-  for (let n = 0; n < 1000 && stack.length; n++) {
-    const [node, parent] = stack.pop()!;
-    if (node.frame?.id === frameId) {
-      const url = typeof node.frame.url === 'string' ? node.frame.url : '';
-      if (/^https?:\/\//i.test(url)) return url;
-      const origin = node.frame.securityOrigin;
-      if (typeof origin !== 'string' || !/^https?:\/\//i.test(origin)) return null;
-      const parentUrl = parent?.frame?.url;
-      if (typeof parentUrl === 'string' && /^https?:\/\//i.test(parentUrl)) {
-        try {
-          if (new URL(parentUrl).origin === origin) return parentUrl;
-        } catch {
-          // fall through to the bare origin
-        }
-      }
-      return origin + '/';
-    }
-    for (const child of node.childFrames ?? []) stack.push([child, node]);
-  }
-  return null;
 }
 
 async function isEditableIsolated(
@@ -373,6 +345,14 @@ const NOTHING_TYPED = 'nothing was typed (the field may already have been cleare
  * frame went away) is reported as unconfirmed — `focus_probe_failed`, which
  * the audit redacts — never as a raw CDP error that would log the value. */
 async function guardedInsert(tabId: number, guard: FillGuard, text: string): Promise<void> {
+  try {
+    // The guard was armed by backend node id, which a page that replaced this
+    // one meanwhile may own too; the text goes to whatever the tab shows NOW.
+    await ensureStillAllowed(tabId);
+  } catch (e) {
+    await guard.finish().catch(() => undefined);
+    throw e;
+  }
   let failed = false;
   try {
     await cdp(tabId, 'Input.insertText', { text });
@@ -608,8 +588,10 @@ export const click: Tool = async (args, ctx) => {
   const observeSpec = parseObserve(args.observe, 'click');
   const tab = await resolveTab(args);
   await ensureAllowed(tab.url);
+  await awaitSettledTab(tab, ctx?.startedAt);
   await attach(tab.id!);
   const objectId = await resolveSelectorOrRef(tab.id!, selector, 'click', ctx?.startedAt);
+  const url = await ensureDocumentAllowed(tab.id!, ctx?.startedAt);
   const out = await cdp<{
     result?: { value?: ClickProbe };
     exceptionDetails?: { text?: string; exception?: { description?: string } };
@@ -659,7 +641,7 @@ export const click: Tool = async (args, ctx) => {
   const observed = observeSpec ? await runObserve(tab.id!, observeSpec, ctx?.startedAt) : null;
   return {
     tabId: tab.id,
-    url: tab.url,
+    url,
     data: { ok: true, ...probe, ...(wait ? { wait } : {}), ...(observed ? { observed } : {}) },
   };
 };
@@ -817,9 +799,11 @@ export const fill: Tool = async (args, ctx) => {
   const observeSpec = parseObserve(args.observe, 'fill');
   const tab = await resolveTab(args);
   await ensureAllowed(tab.url);
+  await awaitSettledTab(tab, ctx?.startedAt);
   await attach(tab.id!);
 
   const objectId = await resolveSelectorOrRef(tab.id!, selector, 'fill', ctx?.startedAt);
+  const url = await ensureDocumentAllowed(tab.id!, ctx?.startedAt);
 
   if (args.allowPassword !== true && (await targetIsPasswordField(tab.id!, objectId))) {
     throw new BridgeError(
@@ -874,7 +858,7 @@ export const fill: Tool = async (args, ctx) => {
       : null;
     return {
       tabId: tab.id,
-      url: tab.url,
+      url,
       data: {
         ok: true,
         tag: prep.result.value?.tag ?? '',
@@ -976,7 +960,7 @@ export const fill: Tool = async (args, ctx) => {
     const fbObserved = observeSpec ? await runObserve(tab.id!, observeSpec, ctx?.startedAt) : null;
     return {
       tabId: tab.id,
-      url: tab.url,
+      url,
       data: {
         ok: true,
         tag: res.tag,
@@ -994,7 +978,7 @@ export const fill: Tool = async (args, ctx) => {
   const observed = observeSpec ? await runObserve(tab.id!, observeSpec, ctx?.startedAt) : null;
   return {
     tabId: tab.id,
-    url: tab.url,
+    url,
     data: {
       ok: true,
       tag: res.tag,
@@ -1009,9 +993,44 @@ export const fill: Tool = async (args, ctx) => {
  *
  * `text: ''` on its own is the least informative answer the tool can give, and
  * it is exactly what a framed page produces. */
-async function emptyRead(tab: chrome.tabs.Tab): Promise<Record<string, unknown>> {
-  const frames = await pageFrameOrigins(tab.id!);
+async function emptyRead(tabId: number): Promise<Record<string, unknown>> {
+  const frames = await pageFrameOrigins(tabId);
   return { text: '', ...(frames.length ? { frames } : {}) };
+}
+
+/** The text of the whole page. */
+async function readWholePage(
+  tabId: number,
+  maxChars: number,
+  offset: number,
+): Promise<Record<string, unknown>> {
+  const doc = await cdp<{ root: { nodeId: number } }>(tabId, 'DOM.getDocument', { depth: 0 });
+  const bodyQ = await cdp<{ nodeId: number }>(tabId, 'DOM.querySelector', {
+    nodeId: doc.root.nodeId,
+    selector: 'body',
+  });
+  if (!bodyQ.nodeId) return await emptyRead(tabId);
+  const resolved = await cdp<{ object: { objectId?: string } }>(tabId, 'DOM.resolveNode', {
+    nodeId: bodyQ.nodeId,
+    objectGroup: CALL_GROUP,
+  });
+  if (!resolved.object.objectId) return await emptyRead(tabId);
+  const out = await cdp<{ result: { value?: string } }>(tabId, 'Runtime.callFunctionOn', {
+    objectId: resolved.object.objectId,
+    functionDeclaration: READ_TEXT_FN,
+    returnByValue: true,
+  });
+  // What this read could NOT see. The body probe does not cross a frame
+  // boundary, so a page whose real content is framed — a checkout, an SSO step,
+  // an embedded dashboard — comes back as the shell's text, or as nothing at
+  // all, with no reason given. `snapshot` learned to say so; this is the tool an
+  // agent reaches for FIRST, so the silence was more expensive here.
+  // Whole-page reads only: a `ref` read is explicitly about one node.
+  const frames = await pageFrameOrigins(tabId);
+  return {
+    ...capText(out.result.value ?? '', maxChars, offset),
+    ...(frames.length ? { frames } : {}),
+  };
 }
 
 export const readText: Tool = async (args, ctx) => {
@@ -1019,6 +1038,7 @@ export const readText: Tool = async (args, ctx) => {
   const offset = parseOffset(args.offset);
   const tab = await resolveTab(args);
   await ensureAllowed(tab.url);
+  await awaitSettledTab(tab, ctx?.startedAt);
   await attach(tab.id!);
 
   if (typeof args.ref === 'string' && isRef(args.ref)) {
@@ -1039,45 +1059,17 @@ export const readText: Tool = async (args, ctx) => {
       'read_text',
       ctx?.startedAt,
     );
+    const url = await ensureDocumentAllowed(tab.id!, ctx?.startedAt);
     const out = await cdp<{ result: { value?: string } }>(tab.id!, 'Runtime.callFunctionOn', {
       objectId,
       functionDeclaration: READ_TEXT_FN,
       returnByValue: true,
     });
-    return { tabId: tab.id, url: tab.url, data: capText(out.result.value ?? '', maxChars, offset) };
+    return { tabId: tab.id, url, data: capText(out.result.value ?? '', maxChars, offset) };
   }
 
-  const doc = await cdp<{ root: { nodeId: number } }>(tab.id!, 'DOM.getDocument', { depth: 0 });
-  const bodyQ = await cdp<{ nodeId: number }>(tab.id!, 'DOM.querySelector', {
-    nodeId: doc.root.nodeId,
-    selector: 'body',
-  });
-  if (!bodyQ.nodeId) return { tabId: tab.id, url: tab.url, data: await emptyRead(tab) };
-  const resolved = await cdp<{ object: { objectId?: string } }>(tab.id!, 'DOM.resolveNode', {
-    nodeId: bodyQ.nodeId,
-    objectGroup: CALL_GROUP,
-  });
-  if (!resolved.object.objectId) {
-    return { tabId: tab.id, url: tab.url, data: await emptyRead(tab) };
-  }
-  const out = await cdp<{ result: { value?: string } }>(tab.id!, 'Runtime.callFunctionOn', {
-    objectId: resolved.object.objectId,
-    functionDeclaration: READ_TEXT_FN,
-    returnByValue: true,
-  });
-  // What this read could NOT see. The body probe does not cross a frame
-  // boundary, so a page whose real content is framed — a checkout, an SSO step,
-  // an embedded dashboard — comes back as the shell's text, or as nothing at
-  // all, with no reason given. `snapshot` learned to say so; this is the tool an
-  // agent reaches for FIRST, so the silence was more expensive here.
-  // Whole-page reads only: a `ref` read is explicitly about one node.
-  const frames = await pageFrameOrigins(tab.id!);
-  return {
-    tabId: tab.id,
-    url: tab.url,
-    data: {
-      ...capText(out.result.value ?? '', maxChars, offset),
-      ...(frames.length ? { frames } : {}),
-    },
-  };
+  const { value, url } = await readDocument(tab.id!, ctx?.startedAt, () =>
+    readWholePage(tab.id!, maxChars, offset),
+  );
+  return { tabId: tab.id, url, data: value };
 };

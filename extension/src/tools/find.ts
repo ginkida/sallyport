@@ -1,7 +1,8 @@
 import { collectInteractive } from './axtree.js';
 import { attach, looksLikeLostContextError } from './cdp.js';
 import { BridgeError } from './errors.js';
-import { ensureAllowed, ensureStillAllowed } from './gates.js';
+import { readDocument } from './document-gate.js';
+import { ensureAllowed } from './gates.js';
 import {
   capMatches,
   matchElements,
@@ -135,15 +136,22 @@ export const find: Tool = async (args, ctx) => {
   let results: Array<{ matches: Match[]; total: number }> = [];
 
   for (;;) {
+    // Timers fire late on a busy machine. Once the call's time is up the gate
+    // refuses to read, and the answer is what the last tick saw.
+    if (results.length && budgetLeft(ctx?.startedAt, Date.now()) < FIND_POLL_MS / 2) break;
     // Re-gate on EVERY tick. A poll can run for 30 s, and the page is free to
     // navigate under us in that time — a single check at entry would let the
     // walk read whatever the tab drifted onto (invariant #3). Also gives us the
     // URL actually read, so the result and the audit row describe the same page
     // rather than the one the call started on.
-    readUrl = await ensureStillAllowed(tab.id!);
+    // The gate stands on both sides of the walk (document-gate.ts).
     let built: Awaited<ReturnType<typeof buildSnapshotTree>>;
     try {
-      built = await buildSnapshotTree(tab.id!, mode, mark);
+      const read = await readDocument(tab.id!, ctx?.startedAt, () =>
+        buildSnapshotTree(tab.id!, mode, mark),
+      );
+      built = read.value;
+      readUrl = read.url;
     } catch (e) {
       // A tick straddling a navigation commit (the "click submit, then find the
       // heading" case timeoutMs exists for) loses its document mid-walk. That
@@ -158,6 +166,7 @@ export const find: Tool = async (args, ctx) => {
             'retry find on the new page',
         );
       }
+      results = []; // its refs died with that document
       await new Promise((r) => setTimeout(r, FIND_POLL_MS));
       continue;
     }

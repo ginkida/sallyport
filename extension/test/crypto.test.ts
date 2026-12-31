@@ -72,7 +72,7 @@ describe('Signer with no secret set', () => {
   it('verify() throws before any secret has been set', async () => {
     const s = new Signer();
     await expect(
-      s.verify({ v: 1, ts: 0, nonce: 'n', type: 'ping', body: {}, mac: 'x' }),
+      s.verify({ v: 2, ts: 0, nonce: 'n', type: 'ping', body: {}, mac: 'x' }),
     ).rejects.toThrow(/no secret/);
   });
 
@@ -107,7 +107,7 @@ describe('Signer.sign / verify roundtrip', () => {
     for (const k of ['v', 'ts', 'nonce', 'type', 'body', 'mac']) {
       expect(out, k).toHaveProperty(k);
     }
-    expect(out.v).toBe(1);
+    expect(out.v).toBe(2);
   });
 
   it('omits id when not given', async () => {
@@ -162,7 +162,7 @@ describe('Signer.verify field validation', () => {
   it('rejects wrong version', async () => {
     const s = await makeSigner(SECRET_BYTES);
     const signed = await s.sign('ping', {});
-    signed.v = 2;
+    signed.v = 1;
     await expect(s.verify(signed)).rejects.toThrow(/version/);
   });
 
@@ -291,7 +291,7 @@ describe('Signer.verify replay protection', () => {
   it('evicts the oldest nonce once the cache overflows (replay allowed after eviction)', async () => {
     const v = await makeSigner(SECRET_BYTES);
     const ping = (nonce: string) =>
-      reSign({ v: 1, ts: Math.floor(Date.now() / 1000), nonce, type: 'ping', body: {} });
+      reSign({ v: 2, ts: Math.floor(Date.now() / 1000), nonce, type: 'ping', body: {} });
     await v.verify(await ping('n-0')); // recorded
     // Still in the cache → replay rejected.
     await expect(v.verify(await ping('n-0'))).rejects.toThrow(/replay/);
@@ -467,14 +467,14 @@ describe('cross-language compatibility', () => {
   // 32-zero-byte secret. The daemon's pytest suite pins the SAME bytes
   // (test_known_cross_language_mac). If you change this, change both.
   const FIXED_ENV = {
-    v: 1,
+    v: 2,
     ts: 1700000000,
     nonce: 'AAAAAAAAAAAAAAAAAAAAAA==',
     type: 'tool_call',
     id: 'req1',
     body: { name: 'navigate', args: { url: 'https://example.com/' } },
   };
-  const EXPECTED_MAC = '/OcAjJGftRL4Aq+yomTyrqJCPIZWNINfGFYVbLUerM0=';
+  const EXPECTED_MAC = 'a9M3qisI/WGwthq1L3S21TpEm3hyLqWX7XcVJXjp8K4=';
 
   it('Node node:crypto reproduces the pinned MAC', () => {
     const mac = createHmac('sha256', Buffer.from(SECRET_BYTES))

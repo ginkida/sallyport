@@ -19,7 +19,7 @@
 import { attach, CALL_GROUP, cdp } from './cdp.js';
 import { resolveSelectorOrRef } from './resolve.js';
 import { BridgeError } from './errors.js';
-import { ensureAllowed, ensureStillAllowed } from './gates.js';
+import { awaitSettledTab, ensureAllowed, ensureDocumentAllowed } from './gates.js';
 import { parseObserve, runObserve } from './observe.js';
 import {
   parseWaitFor,
@@ -105,11 +105,13 @@ export const scroll: Tool = async (args, ctx) => {
   const observeSpec = parseObserve(args.observe, 'scroll');
   const tab = await resolveTab(args);
   await ensureAllowed(tab.url);
+  await awaitSettledTab(tab, ctx?.startedAt);
   await attach(tab.id!);
   const tabId = tab.id!;
 
   if (spec.kind === 'into_view') {
     const objectId = await resolveSelectorOrRef(tabId, spec.selector, 'scroll', ctx?.startedAt);
+    const url = await ensureDocumentAllowed(tabId, ctx?.startedAt);
     const out = await cdp<{ result: { value?: { x: number; y: number } } }>(
       tabId,
       'Runtime.callFunctionOn',
@@ -128,7 +130,7 @@ export const scroll: Tool = async (args, ctx) => {
       : null;
     return {
       tabId,
-      url: tab.url,
+      url,
       data: {
         ok: true,
         mode: 'into_view',
@@ -156,6 +158,7 @@ export const scroll: Tool = async (args, ctx) => {
     }
     objectId = ev.result.objectId;
   }
+  const url = await ensureDocumentAllowed(tabId, ctx?.startedAt);
 
   const out = await cdp<{ result: { value?: ScrollByResult } }>(tabId, 'Runtime.callFunctionOn', {
     objectId,
@@ -180,7 +183,7 @@ export const scroll: Tool = async (args, ctx) => {
     // entry mid-wait; #3). If the container went with the page, or the gate
     // refuses, the first reading is the best there is.
     try {
-      await ensureStillAllowed(tabId);
+      await ensureDocumentAllowed(tabId, ctx?.startedAt);
       const again = await cdp<{ result?: { value?: ScrollByResult } }>(
         tabId,
         'Runtime.callFunctionOn',
@@ -196,7 +199,7 @@ export const scroll: Tool = async (args, ctx) => {
   const observed = observeSpec ? await runObserve(tabId, observeSpec, ctx?.startedAt) : null;
   return {
     tabId,
-    url: tab.url,
+    url,
     data: {
       ok: true,
       mode: spec.to ?? 'by',

@@ -19,6 +19,8 @@ import {
   getEpoch,
   hydrateEpochs,
   adoptOpenedTab,
+  beginAction,
+  endAction,
   agentTabInfo,
   takeAdoptedTabs,
   markHumanTab,
@@ -144,6 +146,7 @@ describe('stripBrokerArgs', () => {
     const out = stripBrokerArgs(args);
     expect(out).toEqual({ tabId: 5, selector: '#x' });
     expect(EXPECTED_EPOCH_ARG in args).toBe(true); // original untouched
+    expect(stripBrokerArgs({ clientGroup: 'g', url: 'x' })).toEqual({ url: 'x' });
   });
 
   it('returns args unchanged when no epoch field is present', () => {
@@ -282,7 +285,7 @@ describe('serialize / hydrate (chrome.storage.session round-trip)', () => {
 describe('planEviction (the tab reaper policy)', () => {
   const tab = (
     tabId: number,
-    over: Partial<{ session: string; lastUsed: number; human: boolean; orphaned: boolean }> = {},
+    over: Partial<{ group: string; lastUsed: number; human: boolean; orphaned: boolean }> = {},
   ) => ({
     tabId,
     epoch: `e${tabId}`,
@@ -293,20 +296,20 @@ describe('planEviction (the tab reaper policy)', () => {
   });
 
   it('does nothing while there is room for one more', () => {
-    const tabs = [tab(1), tab(2)];
-    expect(planEviction(tabs, 3)).toEqual([]);
+    const tabs = [tab(1, { group: 'mine' }), tab(2)];
+    expect(planEviction(tabs, 3, 'mine')).toEqual([]);
   });
 
   it('frees exactly one slot when the create would cross the cap', () => {
-    const tabs = [tab(1, { lastUsed: 10 }), tab(2, { lastUsed: 20 }), tab(3, { lastUsed: 30 })];
+    const tabs = [1, 2, 3].map((id) => tab(id, { group: 'mine', lastUsed: id * 10 }));
     // 3 tabs + the one about to be created = 4 > cap 3, so one must go: the
     // least recently used. Never more than the excess.
-    expect(planEviction(tabs, 3)).toEqual([1]);
+    expect(planEviction(tabs, 3, 'mine')).toEqual([1]);
   });
 
   it("takes orphans before the creating session's own tabs", () => {
     const tabs = [
-      tab(1, { session: 'mine', lastUsed: 1 }), // ours, oldest of all
+      tab(1, { group: 'mine', lastUsed: 1 }), // ours, oldest of all
       tab(2, { orphaned: true, lastUsed: 99 }), // an orphan, freshly used
     ];
     // A finished session's tab can never be named again by anyone; our own
@@ -317,8 +320,8 @@ describe('planEviction (the tab reaper policy)', () => {
   it('never evicts a tab the human engaged with, at any pressure', () => {
     const tabs = [
       tab(1, { orphaned: true, human: true, lastUsed: 1 }),
-      tab(2, { session: 'mine', human: true, lastUsed: 2 }),
-      tab(3, { session: 'mine', lastUsed: 3 }),
+      tab(2, { group: 'mine', human: true, lastUsed: 2 }),
+      tab(3, { group: 'mine', lastUsed: 3 }),
     ];
     // Excess is 2 (3 tabs + 1 vs cap 2) but only one tab is eligible, and the
     // plan stops there rather than reaching for a human's tab.
@@ -326,20 +329,19 @@ describe('planEviction (the tab reaper policy)', () => {
   });
 
   it("never evicts another LIVE session's tabs", () => {
-    const tabs = [
-      tab(1, { session: 'other', lastUsed: 1 }),
-      tab(2, { session: 'mine', lastUsed: 9 }),
-    ];
+    const tabs = [tab(1, { group: 'other', lastUsed: 1 }), tab(2, { group: 'mine', lastUsed: 9 })];
     // 'other' is mid-task somewhere; taking its tab would break it. Ours goes
     // instead even though it is the more recently used of the two.
     expect(planEviction(tabs, 2, 'mine')).toEqual([2]);
     // ...and with nothing of ours to give, nobody is evicted at all.
-    expect(planEviction([tab(1, { session: 'other' })], 1, 'mine')).toEqual([]);
+    expect(planEviction([tab(1, { group: 'other' })], 1, 'mine')).toEqual([]);
   });
 
-  it('treats an unlabelled session and the unlabelled slot as the same caller', () => {
-    const tabs = [tab(1, { lastUsed: 5 })];
-    expect(planEviction(tabs, 1, undefined)).toEqual([1]);
+  it('without a group only orphans can go, even if the label matches', () => {
+    const tabs = [tab(1), { ...tab(2), session: 'same' }, tab(3, { orphaned: true })];
+    expect(planEviction(tabs, 1, undefined)).toEqual([3]);
+    expect(planEviction(tabs, 1, '')).toEqual([3]);
+    expect(planEviction(tabs, 1, 'same')).toEqual([3]);
   });
 
   it('retires at most one still-in-play tab per create', () => {
@@ -348,8 +350,8 @@ describe('planEviction (the tab reaper policy)', () => {
     // this caller caused, and taking all of it would make a session that opens
     // one more page destroy its whole working set.
     const tabs = [
-      ...[1, 2, 3, 4, 5].map((id) => tab(id, { session: 'mine', lastUsed: id })),
-      ...[6, 7, 8, 9, 10].map((id) => tab(id, { session: 'other', lastUsed: id })),
+      ...[1, 2, 3, 4, 5].map((id) => tab(id, { group: 'mine', lastUsed: id })),
+      ...[6, 7, 8, 9, 10].map((id) => tab(id, { group: 'other', lastUsed: id })),
     ];
     expect(planEviction(tabs, 4, 'mine')).toEqual([1]);
   });
@@ -360,13 +362,13 @@ describe('planEviction (the tab reaper policy)', () => {
     // may want the rest.
     const tabs = [
       ...[1, 2, 3, 4].map((id) => tab(id, { orphaned: true, lastUsed: id })),
-      tab(5, { session: 'mine', lastUsed: 99 }),
+      tab(5, { group: 'mine', lastUsed: 99 }),
     ];
     expect(planEviction(tabs, 3, 'mine')).toEqual([1, 2, 3]);
   });
 
   it('is disabled by a zero, negative or unusable cap', () => {
-    const tabs = [tab(1), tab(2), tab(3)];
+    const tabs = [tab(1, { group: 'mine' }), tab(2), tab(3, { orphaned: true })];
     expect(planEviction(tabs, 0, 'mine')).toEqual([]);
     expect(planEviction(tabs, -5, 'mine')).toEqual([]);
     expect(planEviction(tabs, Number.NaN, 'mine')).toEqual([]);
@@ -407,12 +409,14 @@ describe('adopting a tab the PAGE opened', () => {
     // so it has no epoch — and everything downstream then treated it as a
     // stranger (owner-scoped list_tabs hid it, the popup sweep missed it, the
     // reaper never counted it) while the agent could not name it at all.
-    mintEpoch(5, 'writer');
+    mintEpoch(5, 'writer', 'a');
+    beginAction(5);
     expect(adoptOpenedTab(6, 5)).toBe(true);
     expect(getEpoch(6)).toEqual(expect.any(String));
     expect(getEpoch(6)).not.toBe(getEpoch(5)); // its own epoch, not the opener's
     expect(agentTabInfo().find((t) => t.tabId === 6)).toMatchObject({
       session: 'writer',
+      group: 'a',
       human: false,
       orphaned: false,
     });
@@ -423,6 +427,39 @@ describe('adopting a tab the PAGE opened', () => {
     expect(adoptOpenedTab(7, 99)).toBe(false); // opener is not ours
     expect(adoptOpenedTab(8, undefined)).toBe(false); // no opener: a plain new tab
     expect(agentTabIds()).toEqual(new Set([5]));
+  });
+
+  describe('but not one the PERSON opened from an agent tab', () => {
+    const LATER = 60_000; // no call has touched the opener for a while
+
+    it('Cmd+T and Cmd-click name the agent tab as opener too', () => {
+      mintEpoch(5, 'writer');
+      endAction(5, 0);
+      touchTab(5, LATER); // the agent has only been reading since
+      expect(adoptOpenedTab(6, 5, 'https://bank.example/', LATER)).toBe(false);
+      expect(agentTabIds()).toEqual(new Set([5]));
+      expect(takeAdoptedTabs(5)).toEqual([]);
+    });
+
+    it('a new-tab page is theirs even while a call is running', () => {
+      mintEpoch(5, 'writer');
+      beginAction(5);
+      expect(adoptOpenedTab(6, 5, 'chrome://newtab/')).toBe(false);
+      expect(adoptOpenedTab(7, 5, 'about:blank')).toBe(true); // window.open('')
+      expect(adoptOpenedTab(8, 5, 'https://sso.example/')).toBe(true);
+      endAction(5);
+    });
+
+    it('a call counts for as long as it runs, and a few seconds after', () => {
+      mintEpoch(5, 'writer');
+      beginAction(5);
+      beginAction(5);
+      endAction(5, 0);
+      expect(adoptOpenedTab(6, 5, 'https://a.example/', LATER)).toBe(true); // one still runs
+      endAction(5, 0);
+      expect(adoptOpenedTab(7, 5, 'https://b.example/', 4_000)).toBe(true);
+      expect(adoptOpenedTab(8, 5, 'https://c.example/', 5_001)).toBe(false);
+    });
   });
 
   it('never re-mints over a tab we already own', () => {
@@ -438,6 +475,7 @@ describe('adopting a tab the PAGE opened', () => {
     // The daemon records ownership from this list; reporting twice would be
     // harmless, but never reporting is a tab nobody can name.
     mintEpoch(5, 'writer');
+    beginAction(5);
     adoptOpenedTab(6, 5);
     adoptOpenedTab(7, 5);
     const first = takeAdoptedTabs(5);
@@ -449,6 +487,8 @@ describe('adopting a tab the PAGE opened', () => {
   it('keeps each opener queue separate', () => {
     mintEpoch(5, 'a');
     mintEpoch(50, 'b');
+    beginAction(5);
+    beginAction(50);
     adoptOpenedTab(6, 5);
     adoptOpenedTab(60, 50);
     expect(takeAdoptedTabs(50).map((t) => t.tabId)).toEqual([60]);
@@ -457,6 +497,7 @@ describe('adopting a tab the PAGE opened', () => {
 
   it('bounds a page that opens tabs in a loop', () => {
     mintEpoch(5, 'writer');
+    beginAction(5);
     for (let id = 100; id < 140; id++) adoptOpenedTab(id, 5);
     // The queue is capped; the tabs themselves are still adopted, so the popup
     // sweep and the reaper still see them.
@@ -466,6 +507,7 @@ describe('adopting a tab the PAGE opened', () => {
 
   it('drops a queue whose opener closed — nobody will read it', () => {
     mintEpoch(5, 'writer');
+    beginAction(5);
     adoptOpenedTab(6, 5);
     dropEpoch(5);
     expect(takeAdoptedTabs(5)).toEqual([]);

@@ -422,10 +422,9 @@ TOOLS: list[Tool] = [
         description=(
             "Read a tab's recent console errors, warnings and uncaught exceptions (e.g. a click "
             "whose handler threw). Returns {enabled, entries:[{ts, level, text, origin}], "
-            "truncated?}, oldest first. enabled=false means the user has not turned console "
-            "capture on in the extension popup, NOT that there were no errors. Capture starts at "
-            "the first tool call on the tab, without history. Only allowlisted origins are "
-            "reported."
+            "truncated?}, oldest first. enabled=false means capture is off in the popup. "
+            "Capture starts at the first tool call on the tab, without history. Only known, "
+            "allowlisted execution context origins are reported."
         ),
         inputSchema={
             "type": "object",
@@ -474,8 +473,9 @@ TOOLS: list[Tool] = [
             "the page and are invisible to other tools. Dialogs are answered automatically as "
             "they open: alert OK, all others cancel. To accept one, ARM the answer BEFORE the "
             "action that opens it: action:'accept' (promptText for a prompt), then e.g. click "
-            "Delete. An arm serves the next dialog of this page's origin once and is dropped when "
-            "the tab navigates. Without action it reports {enabled, armed, recent:[{ts, type, "
+            "Delete. The arm applies once to this origin's next dialog. Navigation, Pause or "
+            "switching handling off clears it. With no action, returns "
+            "{enabled, armed, recent:[{ts, type, "
             "message, origin, response, armed}]}, oldest first. enabled=false: the user has not "
             "turned on 'auto-handle JS dialogs' in the extension popup, so a dialog freezes the "
             "page until they click it. One already open when handling started is not answered."
@@ -530,7 +530,8 @@ TOOLS: list[Tool] = [
             "canvas, drag-and-drop libraries, games. Give EITHER selector (aimed at a point where "
             "the element is on top) OR x+y in viewport CSS px. covered=true: another element lay "
             "over the target and got the click; hitTarget describes it and hitTargetRef is its "
-            "@eN. not_visible: the target has no size or stays outside the viewport."
+            "@eN. not_visible: the target has no size or stays outside the viewport. In an "
+            "iframe, its own site must be on the allowlist."
         ),
         inputSchema={
             "type": "object",
@@ -670,7 +671,8 @@ TOOLS: list[Tool] = [
             "clicked into. No key events fire: for Enter, Escape or shortcuts use "
             "send_keys. Refused on a focused password field unless allowPassword=true, and "
             "with no_editable_focus when nothing focused can take text (after a navigate "
-            "nothing is; a read-only field counts too)."
+            "nothing is; a read-only field counts too). In an iframe, its own site "
+            "must be on the allowlist."
         ),
         inputSchema={
             "type": "object",
@@ -692,7 +694,8 @@ TOOLS: list[Tool] = [
             "Press keys or shortcuts on whatever element HAS FOCUS; no selector. keys: 'Enter', "
             "'Mod+A' (Cmd on macOS, Ctrl elsewhere), 'Shift+Tab'; several separated by spaces: "
             "'Enter Escape'. To put text in a field use `fill`. Refused on a focused password "
-            "field unless allowPassword=true."
+            "field unless allowPassword=true, and in an iframe whose site is not on the "
+            "allowlist."
         ),
         inputSchema={
             "type": "object",

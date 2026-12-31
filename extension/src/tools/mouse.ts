@@ -9,7 +9,8 @@ import { attach, CALL_GROUP, cdp } from './cdp.js';
 import { parseObserve, runObserve } from './observe.js';
 import { mintLoaderId, resolveSelectorOrRef } from './resolve.js';
 import { BridgeError } from './errors.js';
-import { ensureAllowed } from './gates.js';
+import { ensurePointAllowed } from './frame-gate.js';
+import { awaitSettledTab, ensureAllowed, ensureDocumentAllowed, stillAllowed } from './gates.js';
 import { parseWaitFor, runEmbeddedWait } from './poll.js';
 import { newRef } from './refs.js';
 import { resolveTab } from './tabs.js';
@@ -53,8 +54,10 @@ async function dispatchClick(
   y: number,
   button: string,
   clickCount: number,
-): Promise<void> {
+  startedAt: number | undefined,
+): Promise<string> {
   const bit = BUTTON_BITS[button];
+  await ensurePointAllowed(tabId, x, y, 'mouse_click', startedAt);
   // Hover first: pointermove/mouseover set the hover state many UIs require
   // before they honour a click on the same coordinates.
   await cdp(tabId, 'Input.dispatchMouseEvent', {
@@ -66,7 +69,16 @@ async function dispatchClick(
     pointerType: 'mouse',
   });
   await sleep(HOVER_SETTLE_MS);
+  // Asked again: the hover may have put another frame under the pointer.
+  let frameUrl = await ensurePointAllowed(tabId, x, y, 'mouse_click', startedAt);
   for (let i = 1; i <= clickCount; i++) {
+    if (i > 1) {
+      // The click before may have changed the page or started a navigation. A
+      // question about the point would then be held until the next page is
+      // there; the press is not — it still reaches the page being left.
+      const { moving } = await stillAllowed(tabId);
+      if (!moving) frameUrl = await ensurePointAllowed(tabId, x, y, 'mouse_click', startedAt);
+    }
     await cdp(tabId, 'Input.dispatchMouseEvent', {
       type: 'mousePressed',
       x,
@@ -88,6 +100,7 @@ async function dispatchClick(
     });
     if (i < clickCount) await sleep(BETWEEN_CLICKS_MS);
   }
+  return frameUrl;
 }
 
 /** The hover preamble alone: a single `mouseMoved` with no button pressed —
@@ -95,7 +108,13 @@ async function dispatchClick(
  * press, exposed standalone for the `hover` tool. Strictly weaker than a click
  * (no press/release, so nothing is activated). The state is transient: a CDP
  * synthetic mouseMoved drives :hover only until the next mouse move. */
-async function dispatchHover(tabId: number, x: number, y: number): Promise<void> {
+async function dispatchHover(
+  tabId: number,
+  x: number,
+  y: number,
+  startedAt: number | undefined,
+): Promise<string> {
+  const frameUrl = await ensurePointAllowed(tabId, x, y, 'hover', startedAt);
   await cdp(tabId, 'Input.dispatchMouseEvent', {
     type: 'mouseMoved',
     x,
@@ -104,6 +123,7 @@ async function dispatchHover(tabId: number, x: number, y: number): Promise<void>
     buttons: 0,
     pointerType: 'mouse',
   });
+  return frameUrl;
 }
 
 function parseCoord(raw: unknown, name: string, tool: string): number {
@@ -376,6 +396,7 @@ export const mouseClick: Tool = async (args, ctx) => {
 
   const tab = await resolveTab(args);
   await ensureAllowed(tab.url);
+  await awaitSettledTab(tab, ctx?.startedAt);
   await attach(tab.id!);
 
   if (target.mode === 'coord') {
@@ -383,8 +404,9 @@ export const mouseClick: Tool = async (args, ctx) => {
     // hit diagnostics). validateViewportPoint rejects an off-screen point — CDP
     // silently drops events outside the viewport ("click did nothing").
     const { x, y } = target;
+    const url = await ensureDocumentAllowed(tab.id!, ctx?.startedAt);
     const info = await validateViewportPoint(tab.id!, x, y, 'mouse_click');
-    await dispatchClick(tab.id!, x, y, button, clickCount);
+    const frameUrl = await dispatchClick(tab.id!, x, y, button, clickCount, ctx?.startedAt);
     const coordWait = waitSpec
       ? await runEmbeddedWait(tab.id!, waitSpec, ctx?.startedAt, !!observeSpec)
       : null;
@@ -393,7 +415,8 @@ export const mouseClick: Tool = async (args, ctx) => {
       : null;
     return {
       tabId: tab.id,
-      url: tab.url,
+      url,
+      frameUrl,
       data: {
         ok: true,
         x,
@@ -413,6 +436,7 @@ export const mouseClick: Tool = async (args, ctx) => {
     'mouse_click',
     ctx?.startedAt,
   );
+  const url = await ensureDocumentAllowed(tab.id!, ctx?.startedAt);
   const {
     point,
     hitTargetRef: aimedRef,
@@ -426,7 +450,14 @@ export const mouseClick: Tool = async (args, ctx) => {
     throw new BridgeError('not_visible', offViewportMessage('mouse_click', point));
   }
 
-  await dispatchClick(tab.id!, point.x, point.y, button, clickCount);
+  const frameUrl = await dispatchClick(
+    tab.id!,
+    point.x,
+    point.y,
+    button,
+    clickCount,
+    ctx?.startedAt,
+  );
   const wait = waitSpec
     ? await runEmbeddedWait(tab.id!, waitSpec, ctx?.startedAt, !!observeSpec)
     : null;
@@ -439,7 +470,8 @@ export const mouseClick: Tool = async (args, ctx) => {
 
   return {
     tabId: tab.id,
-    url: tab.url,
+    url,
+    frameUrl,
     data: {
       ok: true,
       tag: point.tag,
@@ -480,12 +512,14 @@ export const hover: Tool = async (args, ctx) => {
 
   const tab = await resolveTab(args);
   await ensureAllowed(tab.url);
+  await awaitSettledTab(tab, ctx?.startedAt);
   await attach(tab.id!);
 
   if (target.mode === 'coord') {
     const { x, y } = target;
+    const url = await ensureDocumentAllowed(tab.id!, ctx?.startedAt);
     const info = await validateViewportPoint(tab.id!, x, y, 'hover');
-    await dispatchHover(tab.id!, x, y);
+    const frameUrl = await dispatchHover(tab.id!, x, y, ctx?.startedAt);
     const coordWait = waitSpec
       ? await runEmbeddedWait(tab.id!, waitSpec, ctx?.startedAt, !!observeSpec)
       : null;
@@ -494,7 +528,8 @@ export const hover: Tool = async (args, ctx) => {
       : null;
     return {
       tabId: tab.id,
-      url: tab.url,
+      url,
+      frameUrl,
       data: {
         ok: true,
         x,
@@ -507,6 +542,7 @@ export const hover: Tool = async (args, ctx) => {
   }
 
   const objectId = await resolveSelectorOrRef(tab.id!, target.selector, 'hover', ctx?.startedAt);
+  const url = await ensureDocumentAllowed(tab.id!, ctx?.startedAt);
   const {
     point,
     hitTargetRef: aimedRef,
@@ -520,7 +556,7 @@ export const hover: Tool = async (args, ctx) => {
     throw new BridgeError('not_visible', offViewportMessage('hover', point));
   }
 
-  await dispatchHover(tab.id!, point.x, point.y);
+  const frameUrl = await dispatchHover(tab.id!, point.x, point.y, ctx?.startedAt);
   const wait = waitSpec
     ? await runEmbeddedWait(tab.id!, waitSpec, ctx?.startedAt, !!observeSpec)
     : null;
@@ -532,7 +568,8 @@ export const hover: Tool = async (args, ctx) => {
 
   return {
     tabId: tab.id,
-    url: tab.url,
+    url,
+    frameUrl,
     data: {
       ok: true,
       tag: point.tag,

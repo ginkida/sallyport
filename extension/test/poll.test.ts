@@ -1148,9 +1148,10 @@ describe('scroll — atBottom after an embedded wait', () => {
           return { result: { value: { x: 0, y: 1000, scrollHeight: 1500, clientHeight: 500 } } };
         }
         if (p?.functionDeclaration === SELECTOR_VISIBILITY_FN) {
-          moved = true;
           return { result: { value: { visible: true, total: 1 } } };
         }
+        // The wait's own cleanup: its answer has been given.
+        if (method === 'Runtime.releaseObjectGroup') moved = true;
         return { result: { value: { x: 0, y: 0, scrollHeight: 9999, clientHeight: 1 } } };
       });
     const res = await scroll({

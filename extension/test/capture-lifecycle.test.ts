@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-type Listener = (source: { tabId?: number }, method: string, params?: unknown) => void;
+type Listener = (source: chrome.debugger.DebuggerSession, method: string, params?: unknown) => void;
 type SettingsListener = (changes: Record<string, { newValue?: unknown }>, area: string) => void;
 
 function deferred<T>() {
@@ -43,12 +43,358 @@ describe('capture lifecycle', () => {
   afterEach(() => vi.unstubAllGlobals());
 
   function emit(tabId: number, method: string, params: unknown) {
+    if (method === 'Runtime.consoleAPICalled' || method === 'Runtime.exceptionThrown') {
+      params = { timestamp: Date.now(), ...(params as object) };
+    }
     for (const listener of listeners) listener({ tabId }, method, params);
   }
 
   function changeSettings(value: unknown, area = 'local', key = 'sallyport_settings') {
     for (const listener of settingsListeners) listener({ [key]: { newValue: value } }, area);
   }
+
+  async function toolsWithSettings(settings: Record<string, boolean>) {
+    const store: Record<string, unknown> = {
+      sallyport_settings: settings,
+      sallyport_allowlist: [{ pattern: 'example.com', allowEvaluate: false, addedAt: 0 }],
+    };
+    Object.assign(chrome.storage, {
+      local: {
+        get: async () => ({ ...store }),
+        set: async (patch: Record<string, unknown>) => {
+          Object.assign(store, patch);
+          if ('sallyport_settings' in patch) changeSettings(patch.sallyport_settings);
+        },
+      },
+    });
+    Object.assign(chrome, {
+      tabs: { get: async (id: number) => ({ id, url: 'https://example.com/' }) },
+    });
+    chrome.debugger.attach = vi.fn().mockResolvedValue(undefined);
+    (await import('../src/tools/capture-settings.js')).installCaptureSettingsListener();
+    const { setSettings } = await import('../src/storage.js');
+    const { runTool } = await import('../src/tools.js');
+    return { runTool, setSettings };
+  }
+
+  const context = (tabId: number, id: number, origin = 'https://example.com') =>
+    emit(tabId, 'Runtime.executionContextCreated', { context: { id, origin } });
+
+  it('console_tail uses the producing context across frames and navigations, never a script URL', async () => {
+    const { runTool } = await toolsWithSettings({ captureConsole: true });
+    const tail = () => runTool('console_tail', { tabId: 1 });
+    await tail();
+    await runTool('console_tail', { tabId: 2 });
+    const log = (executionContextId: number, text: string, url?: string) =>
+      emit(1, 'Runtime.consoleAPICalled', {
+        type: 'error',
+        executionContextId,
+        args: [{ value: text }],
+        stackTrace: { callFrames: [{ url }] },
+      });
+    const script = 'https://example.com/library.js';
+    context(1, 7, 'https://frame.example.com');
+    context(2, 7); // same numeric id in a different tab
+    log(7, 'foreign frame', script);
+    log(8, 'unknown context', script);
+    context(1, 8, 'null');
+    log(8, 'opaque', script);
+    emit(1, 'Runtime.exceptionThrown', {
+      exceptionDetails: { executionContextId: 7, text: 'foreign exception', url: script },
+    });
+    context(1, 9);
+    for (const listener of listeners) {
+      listener({ tabId: 1, sessionId: 'child' }, 'Runtime.consoleAPICalled', {
+        type: 'error',
+        timestamp: Date.now(),
+        executionContextId: 9,
+        args: [{ value: 'different session' }],
+      });
+    }
+    log(9, 'inline');
+    log(9, 'cdn', 'https://cdn.example.org/script.js');
+    emit(1, 'Runtime.exceptionThrown', {
+      exceptionDetails: { executionContextId: 9, text: 'local exception' },
+    });
+    emit(1, 'Runtime.executionContextDestroyed', { executionContextId: 9 });
+    log(9, 'destroyed', script);
+    context(1, 10);
+    emit(1, 'Runtime.executionContextsCleared', {});
+    log(10, 'previous document', script);
+    expect(await tail()).toMatchObject({
+      entries: ['inline', 'cdn', 'local exception'].map((text) => ({
+        text,
+        origin: 'https://example.com',
+      })),
+    });
+  });
+
+  function confirm(tabId: number) {
+    emit(tabId, 'Page.javascriptDialogOpening', { type: 'confirm', url: 'https://example.com' });
+  }
+
+  it('uses browser timestamps and rejects console history on opt-in and restart', async () => {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(1000);
+    const log = (timestamp: number, value: string) =>
+      emit(1, 'Runtime.consoleAPICalled', {
+        type: 'error',
+        executionContextId: 7,
+        timestamp,
+        args: [{ value }],
+      });
+    const exception = (timestamp: number, text: string) =>
+      emit(1, 'Runtime.exceptionThrown', {
+        timestamp,
+        exceptionDetails: { executionContextId: 7, text },
+      });
+    try {
+      const first = await toolsWithSettings({ captureConsole: false });
+      await first.setSettings({ captureConsole: true });
+      await first.runTool('console_tail', { tabId: 1 });
+      context(1, 7);
+      clock.mockReturnValue(1500);
+      log(999, 'before opt-in');
+      exception(990, 'old exception');
+      log(1001.5, 'new');
+      exception(1020, 'new exception');
+      expect(await first.runTool('console_tail', { tabId: 1 })).toMatchObject({
+        entries: [
+          { text: 'new', ts: 1001.5 },
+          { text: 'new exception', ts: 1020 },
+        ],
+      });
+
+      vi.resetModules();
+      listeners = [];
+      settingsListeners = [];
+      const fresh = await toolsWithSettings({ captureConsole: true });
+      vi.mocked(chrome.debugger.attach).mockRejectedValue(new Error('already attached'));
+      await fresh.runTool('console_tail', { tabId: 1 });
+      context(1, 7);
+      clock.mockReturnValue(2000);
+      log(1001.5, 'new'); // replayed by Runtime.enable
+      exception(1020, 'new exception');
+      log(1540, 'after restart');
+      expect(await fresh.runTool('console_tail', { tabId: 1 })).toMatchObject({
+        entries: [{ text: 'after restart', ts: 1540 }],
+      });
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('recovers console contexts on the first attach to a surviving session', async () => {
+    const { runTool } = await toolsWithSettings({ captureConsole: true });
+    vi.mocked(chrome.debugger.attach).mockRejectedValue(new Error('already attached'));
+    let enabled = true;
+    sendCommand.mockImplementation((_target, method) => {
+      if (method === 'Runtime.disable') enabled = false;
+      if (method === 'Runtime.enable' && !enabled) {
+        enabled = true;
+        context(1, 7);
+      }
+      return Promise.resolve({});
+    });
+    await runTool('console_tail', { tabId: 1 });
+    emit(1, 'Runtime.consoleAPICalled', {
+      type: 'warning',
+      executionContextId: 7,
+      args: [{ value: 'after restart' }],
+    });
+    expect(await runTool('console_tail', { tabId: 1 })).toMatchObject({
+      entries: [{ text: 'after restart' }],
+    });
+    expect(sent(1).filter((m) => m === 'Runtime.disable')).toHaveLength(1);
+  });
+
+  it.each([{ handleDialogs: false }, { paused: true }])(
+    'revokes idle dialogs and pending answers synchronously on %j',
+    async (off) => {
+      const { runTool, setSettings } = await toolsWithSettings({ handleDialogs: true });
+      const dialogs = await import('../src/tools/dialog-capture.js');
+      const arm = () => runTool('handle_dialog', { tabId: 1, action: 'accept' });
+      expect(await arm()).toMatchObject({ armed: { action: 'accept' } });
+      await runTool('handle_dialog', { tabId: 2 });
+      sendCommand.mockClear();
+      await setSettings(off);
+      expect(dialogs.getArmedDialog(1)).toBeUndefined();
+      confirm(1);
+      confirm(2);
+      expect(sent(1)).toEqual(['Page.disable']);
+      expect(sent(2)).toEqual(['Page.disable']);
+      await dialogs.ensureDialogCapture(1); // stale attach
+      expect(sent(1)).not.toContain('Page.enable');
+      await setSettings({ handleDialogs: true, paused: false });
+      expect(await runTool('handle_dialog', { tabId: 1 })).toMatchObject({ armed: null });
+      confirm(1);
+      await arm();
+      confirm(1);
+      confirm(1);
+      expect(
+        sendCommand.mock.calls
+          .filter(([, method]) => method === 'Page.handleJavaScriptDialog')
+          .map(([, , params]) => params.accept),
+      ).toEqual([false, true, false]);
+    },
+  );
+
+  it('keeps errors logged while the first attach is still being set up', async () => {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(1000);
+    try {
+      const { runTool } = await toolsWithSettings({ captureConsole: true });
+      vi.mocked(chrome.debugger.attach).mockImplementation(async () => {
+        clock.mockReturnValue(1010);
+      });
+      await runTool('console_tail', { tabId: 1 });
+      context(1, 7);
+      const log = (timestamp: number, value: string) =>
+        emit(1, 'Runtime.consoleAPICalled', {
+          type: 'error',
+          executionContextId: 7,
+          timestamp,
+          args: [{ value }],
+        });
+      log(999, 'before the attach');
+      log(1005, 'page start-up');
+      clock.mockReturnValue(500); // the system clock was corrected
+      log(500, 'after the correction');
+      expect(await runTool('console_tail', { tabId: 1 })).toMatchObject({
+        entries: [{ text: 'page start-up' }, { text: 'after the correction' }],
+      });
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it.each([{ handleDialogs: false }, { paused: true }])(
+    'a handle_dialog call queued before %j cannot enable or arm after resume',
+    async (off) => {
+      const { runTool, setSettings } = await toolsWithSettings({ handleDialogs: true });
+      const { onTab } = await import('../src/tools/tab-chain.js');
+      const gate = deferred<void>();
+      const held = onTab(1, () => gate.promise);
+      const arm = () => runTool('handle_dialog', { tabId: 1, action: 'accept' });
+      const pending = arm();
+      await flush();
+      await setSettings(off);
+      await setSettings({ handleDialogs: true, paused: false });
+      gate.resolve();
+      await held;
+      expect(await pending).toMatchObject({ armed: null });
+      expect(sent(1)).not.toContain('Page.enable');
+      expect(await arm()).toMatchObject({ armed: { action: 'accept' } });
+    },
+  );
+
+  it.each([
+    { handleDialogs: true, paused: false, answers: [false, true] },
+    { handleDialogs: false, paused: false, answers: [] },
+    { handleDialogs: true, paused: true, answers: [] },
+  ])(
+    'checks startup settings before answering a surviving idle session %j',
+    async ({ handleDialogs, paused, answers }) => {
+      const read = deferred<object>();
+      Object.assign(chrome.storage, { local: { get: () => read.promise } });
+      (await import('../src/tools/capture-settings.js')).installCaptureSettingsListener();
+      confirm(7);
+      expect(sendCommand).not.toHaveBeenCalled();
+      read.resolve({ sallyport_settings: { handleDialogs, paused } });
+      await flush();
+      emit(7, 'Page.javascriptDialogOpening', { type: 'alert' });
+      await flush();
+      expect(
+        sendCommand.mock.calls
+          .filter(([, method]) => method === 'Page.handleJavaScriptDialog')
+          .map(([, , params]) => params.accept),
+      ).toEqual(answers);
+      expect(sent(7)).not.toContain('Page.enable');
+    },
+  );
+
+  it('never gives the answer for one dialog to the next after a worker restart', async () => {
+    const read = deferred<object>();
+    Object.assign(chrome.storage, { local: { get: () => read.promise } });
+    (await import('../src/tools/capture-settings.js')).installCaptureSettingsListener();
+    emit(7, 'Page.javascriptDialogOpening', { type: 'alert' });
+    emit(7, 'Page.javascriptDialogClosed', { result: true }); // the person was faster
+    confirm(7);
+    read.resolve({ sallyport_settings: { handleDialogs: true } });
+    await flush();
+    expect(sendCommand.mock.calls).toEqual([
+      [{ tabId: 7 }, 'Page.handleJavaScriptDialog', { accept: false }],
+    ]);
+  });
+
+  it('does not revive a session that ended while the startup settings were read', async () => {
+    const read = deferred<object>();
+    Object.assign(chrome.storage, { local: { get: () => read.promise } });
+    (await import('../src/tools/capture-settings.js')).installCaptureSettingsListener();
+    const dialogs = await import('../src/tools/dialog-capture.js');
+    confirm(7);
+    dialogs.clearDialogs(7);
+    read.resolve({ sallyport_settings: { handleDialogs: true } });
+    await flush();
+    expect(sendCommand).not.toHaveBeenCalled();
+    await dialogs.ensureDialogCapture(7);
+    expect(sent(7)).toEqual(['Page.enable']);
+  });
+
+  it('revokes surviving debugger sessions after a worker restart without attaching to any tab', async () => {
+    const { setSettings } = await toolsWithSettings({ handleDialogs: true });
+    chrome.debugger.getTargets = vi
+      .fn()
+      .mockResolvedValue([
+        { tabId: 7, attached: true },
+        { tabId: 8, attached: false },
+        { attached: true },
+      ]);
+    await setSettings({ handleDialogs: false });
+    confirm(7);
+    await flush();
+    expect(sent(7)).toEqual(['Page.disable']);
+    expect(sendCommand).toHaveBeenCalledTimes(1);
+    expect(chrome.debugger.attach).not.toHaveBeenCalled();
+  });
+
+  it('revokes on worker startup when the popup switched handling off before wake-up', async () => {
+    chrome.debugger.getTargets = vi.fn().mockResolvedValue([{ tabId: 7, attached: true }]);
+    await toolsWithSettings({ handleDialogs: false });
+    await flush();
+    confirm(7);
+    expect(sent(7)).toEqual(['Page.disable']);
+  });
+
+  it('a late target list cannot revoke a new opt-in, and a late enable cannot re-arm', async () => {
+    const targets = deferred<object[]>();
+    chrome.debugger.getTargets = vi.fn().mockReturnValue(targets.promise);
+    const { runTool, setSettings } = await toolsWithSettings({ handleDialogs: true });
+    const enable = deferred<object>();
+    const started = deferred<void>();
+    sendCommand.mockImplementation((_target, method) => {
+      if (method === 'Page.enable') {
+        started.resolve();
+        return enable.promise;
+      }
+      return Promise.resolve({});
+    });
+    const pending = runTool('handle_dialog', { tabId: 1, action: 'accept' });
+    await started.promise;
+    await setSettings({ handleDialogs: false });
+    await setSettings({ handleDialogs: true });
+    // Another call has already started a new capture on this tab.
+    sendCommand.mockResolvedValue({});
+    await (await import('../src/tools/cdp.js')).attach(1);
+    enable.resolve({});
+    expect(await pending).toMatchObject({ armed: null });
+    await runTool('handle_dialog', { tabId: 2, action: 'accept' });
+    targets.resolve([{ tabId: 2, attached: true }]);
+    await flush();
+    confirm(2);
+    expect(sent(2)).not.toContain('Page.disable');
+    expect(sendCommand).toHaveBeenCalledWith({ tabId: 2 }, 'Page.handleJavaScriptDialog', {
+      accept: true,
+    });
+  });
 
   function response(tabId: number, requestId = 'request-1') {
     emit(tabId, 'Network.requestWillBeSent', {
@@ -71,12 +417,15 @@ describe('capture lifecycle', () => {
           enable: capture.ensureConsoleCapture,
           clear: capture.clearConsole,
           read: capture.readConsole,
-          emit: (tabId: number) =>
+          emit: (tabId: number) => {
+            context(tabId, 1);
             emit(tabId, 'Runtime.consoleAPICalled', {
               type: 'error',
+              executionContextId: 1,
               args: [{ value: 'message' }],
               stackTrace: { callFrames: [{ url: 'https://example.com/app.js' }] },
-            }),
+            });
+          },
         };
       }
       const capture = await import('../src/tools/network-capture.js');
@@ -568,8 +917,10 @@ describe('capture lifecycle', () => {
       );
       // ...and the generation token keeps the resolved enable from recording.
       if (kind === 'console') {
+        context(1, 1);
         emit(1, 'Runtime.consoleAPICalled', {
           type: 'error',
+          executionContextId: 1,
           args: [{ value: 'late' }],
           stackTrace: { callFrames: [{ url: 'https://example.com/app.js' }] },
         });
@@ -634,7 +985,12 @@ describe('capture lifecycle', () => {
       await capture.ensureNetworkCapture(1);
       await consoleCapture.ensureConsoleCapture(1);
       response(1);
-      emit(1, 'Runtime.consoleAPICalled', { type: 'error', args: [{ value: 'old log' }] });
+      context(1, 1);
+      emit(1, 'Runtime.consoleAPICalled', {
+        type: 'error',
+        executionContextId: 1,
+        args: [{ value: 'old log' }],
+      });
       await Promise.resolve();
       cdp.recordEmulatedDsf(1, 2);
       expect(capture.readNetwork(1)).toHaveLength(1);
@@ -647,6 +1003,9 @@ describe('capture lifecycle', () => {
       expect(cdp.getEmulatedDsf(1)).toBeUndefined();
       // No browser event was emitted; the next attachment must enable again.
       sendCommand.mockClear();
+      await consoleCapture.ensureConsoleCapture(1);
+      emit(1, 'Runtime.consoleAPICalled', { type: 'error', executionContextId: 1 });
+      expect(consoleCapture.readConsole(1)).toEqual([]);
       await capture.ensureNetworkCapture(1);
       expect(sendCommand).toHaveBeenCalledWith({ tabId: 1 }, 'Network.enable', expect.anything());
     },

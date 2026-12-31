@@ -22,9 +22,9 @@ import {
   staleRefError,
   unverifiedRefError,
 } from './errors.js';
-import { ensureAllowed, ensureStillAllowed } from './gates.js';
+import { ensureAllowed, ensureStillAllowed, stillAllowed } from './gates.js';
 import { getRef, isRef } from './refs.js';
-import { mainFrameLoaderId, refDocumentState } from './resolve.js';
+import { mainFrameLoaderId, mintLoaderId, refDocumentState } from './resolve.js';
 import { getTabOrGone } from './tab-resolve.js';
 import {
   attachDeadlineMs,
@@ -600,14 +600,30 @@ async function pollLoop(
     // preceded this wait followed a link off-site. One entry check must not
     // license half a minute of reading whatever the tab drifted onto
     // (invariant #3); `find` already worked this way.
-    const url = await ensureStillAllowed(tabId);
+    const { url, moving } = await stillAllowed(tabId);
     if (seen) seen.url = url;
     const readAt = Date.now();
-    const { holds, matchedText }: Reading = quietAlone
-      ? { holds: false }
-      : await answered(readCondition(ch, spec));
+    // A selector AND a text are two questions: both must be put to one page.
+    const combined = spec.selector !== null && spec.text !== null && !moving;
+    const asked = combined ? await answered(mintLoaderId(tabId)) : null;
+    // Moving: an unread tick, and `quiet` cannot settle on it either (the tab
+    // is loading, see below).
+    const reading: Reading = moving
+      ? { holds: null }
+      : quietAlone
+        ? { holds: false }
+        : await answered(readCondition(ch, spec));
+    const onePage =
+      reading.holds !== true || !combined || (await answered(mintLoaderId(tabId))) === asked;
+    // The page it moved on to may be off the allowlist: this may be the last tick.
+    if (!onePage) await ensureStillAllowed(tabId);
+    const { holds, matchedText }: Reading = onePage ? reading : { holds: null };
     const probeMs = Date.now() - readAt;
     if (holds === true) {
+      // The page may have changed under the reading: the answer is only given
+      // for a page the allowlist covers.
+      const readUrl = await ensureStillAllowed(tabId);
+      if (seen) seen.url = readUrl;
       return {
         found: true,
         elapsedMs: Date.now() - start,
@@ -618,7 +634,7 @@ async function pollLoop(
     if (watch) {
       // Sampled AFTER the condition: an unchanged counter then says nothing has
       // moved since before this tick's reading, so "still false" is current.
-      let sig = await answered(watch.sample());
+      let sig = moving ? null : await answered(watch.sample());
       const at = performance.now();
       // A tab that is loading is not a page with nothing more to render: its
       // scripts may not have run (navigate, reload), or the click before this
@@ -1052,13 +1068,15 @@ export async function settleFor(
   const watch = quiescenceWatch(tabId, spec.root);
   try {
     for (;;) {
-      const url = await ensureStillAllowed(tabId);
+      const { url, moving } = await stillAllowed(tabId);
       if (seen) seen.url = url;
-      const sig = await raceDeadline(
-        watch.sample(),
-        Math.max(0, spec.timeoutMs - (performance.now() - start)) + PROBE_GRACE_MS,
-        () => new ProbeTimeout(),
-      );
+      const sig = moving
+        ? null
+        : await raceDeadline(
+            watch.sample(),
+            Math.max(0, spec.timeoutMs - (performance.now() - start)) + PROBE_GRACE_MS,
+            () => new ProbeTimeout(),
+          );
       const now = performance.now();
       const step = advanceSettle(state, sig, now, spec.stableMs);
       state = step.state;

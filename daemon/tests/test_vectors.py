@@ -21,7 +21,7 @@ from pathlib import Path
 
 import pytest
 
-from sallyport_daemon.protocol import canonical_json
+from sallyport_daemon.protocol import PROTOCOL_VERSION, canonical_json
 
 VECTORS_PATH = Path(__file__).resolve().parents[2] / "fixtures" / "canonical-vectors.json"
 SECRET = bytes(32)
@@ -62,3 +62,10 @@ def test_fixture_file_has_no_duplicate_names() -> None:
 
 def test_fixture_file_is_non_empty() -> None:
     assert len(_load()) >= 10  # we always carry at least a baseline set
+
+
+def test_envelope_vectors_speak_the_current_protocol() -> None:
+    """A protocol bump has to regenerate the fixture."""
+    envelopes = [v["input"] for v in _load() if str(v["name"]).startswith("envelope_")]
+    assert envelopes
+    assert {e["v"] for e in envelopes if isinstance(e, dict)} == {PROTOCOL_VERSION}

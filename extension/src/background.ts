@@ -20,6 +20,7 @@ import { badgeFromStatus } from './badge.js';
 import { extractHostname } from './format.js';
 import { adoptOpenedTab, dropEpoch, setBrokerMode } from './tools/ownership.js';
 import { loadEpochs, persistEpochs, reconcileWithLiveTabs } from './tools/ownership-store.js';
+import { forgetAgentWindow } from './tools/agent-window.js';
 import { installHumanInterestListeners } from './human-interest.js';
 import { closeAgentTabs, listAgentTabs } from './agent-tabs.js';
 import { detach, releaseKeepAwakeEverywhere, sweepStrandedHygiene } from './tools/cdp.js';
@@ -31,6 +32,7 @@ import {
 } from './disconnect-release.js';
 import { releaseStrandedTabs } from './tools/release.js';
 import { installCaptureSettingsListener } from './tools/capture-settings.js';
+import { setDialogCaptureAllowed } from './tools/dialog-capture.js';
 
 // Capture opt-out must reach idle tabs, not just the next driven one — so the
 // settings listener is wired here, at worker load, alongside the other
@@ -73,9 +75,9 @@ async function setSettingsForConnection(
 // bridge because the bridge's status callback feeds it; it only reads the
 // bridge's state when called, by which time `bridge` exists.
 // "Connected" here means the daemon ANSWERED the hello on this socket, not
-// that the socket opened: the state machine reports `connected` at WS open, and
-// a daemon that accepts and then refuses (wrong secret, slot taken) would
-// otherwise restart the outage clock every few seconds and never let it run out.
+// that the socket opened: a daemon that accepts and then refuses (wrong secret,
+// slot taken) would otherwise restart the outage clock every few seconds and
+// never let it run out.
 let acked = false;
 /** How long a housekeeping detach waits behind a tab's running call. */
 const DETACH_CHAIN_WAIT_MS = 3_000;
@@ -223,17 +225,20 @@ async function bootBridgeOnce(): Promise<void> {
 chrome.tabs.onRemoved.addListener((tabId) => {
   if (dropEpoch(tabId)) void persistEpochs();
 });
+chrome.windows.onRemoved.addListener((windowId) => void forgetAgentWindow(windowId));
 
 // A tab the PAGE opened — a target="_blank" link, a window.open, an OAuth
 // popup. The browser makes it, so it has no epoch of ours, and without this it
 // was a stranger to everything: owner-scoped `list_tabs` filtered it out, the
 // daemon answered `tab_not_owned`, the popup's "Agent tabs" sweep never listed
-// it and the reaper never counted it. A tab spawned BY a tab the caller owns is
-// theirs — the call that spawned it had already passed the ownership gate on
-// the opener — so it is adopted here and reported in that call's result.
+// it and the reaper never counted it. A tab a CALL made the page open is the
+// caller's — the call had already passed the ownership gate on the opener — so
+// it is adopted here and reported in that call's result. One the person opened
+// from there is not (`adoptOpenedTab` tells them apart).
 chrome.tabs.onCreated.addListener((tab) => {
   if (tab.id === undefined) return;
-  if (adoptOpenedTab(tab.id, tab.openerTabId)) void persistEpochs();
+  const url = tab.pendingUrl || tab.url;
+  if (adoptOpenedTab(tab.id, tab.openerTabId, url)) void persistEpochs();
 });
 
 // "The human looked at this one" — the reaper's stop sign and what keeps an
@@ -341,6 +346,7 @@ chrome.runtime.onMessage.addListener((msg: PopupMessage, sender, sendResponse) =
           sendResponse({ ok: true });
           break;
         case 'PAUSE':
+          setDialogCaptureAllowed(false); // before pause() waits on storage
           await bridge.pause();
           sendResponse({ ok: true });
           break;

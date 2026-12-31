@@ -11,6 +11,8 @@ import json
 import os
 from pathlib import Path
 
+import pytest
+
 from sallyport_daemon.pidfile import (
     daemon_version,
     pidfile_path,
@@ -155,3 +157,16 @@ def test_remove_leaves_foreign_status_file(tmp_path: Path) -> None:
 
 def test_remove_missing_status_file_is_silent(tmp_path: Path) -> None:
     remove_status(tmp_path / "gone.status.json")  # must not raise
+
+
+@pytest.mark.parametrize("content", ["[]", "7", '"x"', "null", "{", ""])
+def test_removal_survives_a_file_that_is_not_ours_or_not_an_object(
+    tmp_path: Path, content: str
+) -> None:
+    """Runs in the daemon's shutdown path: valid JSON of the wrong shape used to
+    raise out of it."""
+    path = tmp_path / "daemon-1.pid"
+    path.write_text(content)
+    remove_pidfile(path)
+    remove_status(path)
+    assert path.read_text() == content

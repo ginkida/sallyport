@@ -67,8 +67,19 @@ type CDPResponder = (
   source?: { tabId: number; sessionId?: string },
 ) => unknown;
 
+const PAGE = 'https://app.example.com/';
+
 function installCdpResponder(respond: CDPResponder): void {
   (globalThis as unknown as { chrome: unknown }).chrome = {
+    storage: {
+      local: {
+        async get() {
+          return {
+            sallyport_allowlist: [{ pattern: 'app.example.com', allowEvaluate: false, addedAt: 0 }],
+          };
+        },
+      },
+    },
     debugger: {
       async sendCommand(
         _source: { tabId: number },
@@ -92,8 +103,8 @@ describe('ensureNotPasswordField — CDP focus walk', () => {
       if (method === 'Page.getFrameTree') {
         return {
           frameTree: {
-            frame: { id: 'top' },
-            childFrames: [{ frame: { id: 'cross-origin-child' } }],
+            frame: { id: 'top', url: PAGE },
+            childFrames: [{ frame: { id: 'cross-origin-child', url: PAGE } }],
           },
         };
       }
@@ -122,8 +133,8 @@ describe('ensureNotPasswordField — CDP focus walk', () => {
       if (method === 'Page.getFrameTree') {
         return {
           frameTree: {
-            frame: { id: 'top' },
-            childFrames: [{ frame: { id: 'oopif-target' } }],
+            frame: { id: 'top', url: PAGE },
+            childFrames: [{ frame: { id: 'oopif-target', url: PAGE } }],
           },
         };
       }
@@ -170,7 +181,12 @@ describe('ensureNotPasswordField — CDP focus walk', () => {
     installCdpResponder((method, params, source) => {
       calls.push({ method, sessionId: source?.sessionId });
       if (method === 'Page.getFrameTree') {
-        return { frameTree: { frame: { id: 'top' }, childFrames: [{ frame: { id: 'oopif' } }] } };
+        return {
+          frameTree: {
+            frame: { id: 'top', url: PAGE },
+            childFrames: [{ frame: { id: 'oopif', url: PAGE } }],
+          },
+        };
       }
       if (method === 'Accessibility.getFullAXTree' && source?.sessionId === 'child-session') {
         throw new Error('child renderer gone');
@@ -204,7 +220,7 @@ describe('ensureNotPasswordField — CDP focus walk', () => {
 
   it('blocks a password input exposed by AX inside a closed shadow root', async () => {
     installCdpResponder((method) => {
-      if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'top' } } };
+      if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'top', url: PAGE } } };
       if (method === 'Accessibility.getFullAXTree') return { nodes: [focusedAxNode(30)] };
       if (method === 'DOM.describeNode') {
         return { node: { nodeName: 'INPUT', attributes: ['type', 'PASSWORD'] } };
@@ -219,7 +235,7 @@ describe('ensureNotPasswordField — CDP focus walk', () => {
 
   it('allows a fully described focused text input', async () => {
     installCdpResponder((method) => {
-      if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'top' } } };
+      if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'top', url: PAGE } } };
       if (method === 'Accessibility.getFullAXTree') return { nodes: [focusedAxNode(40)] };
       if (method === 'DOM.describeNode') {
         return { node: { nodeName: 'INPUT', attributes: ['type', 'text'] } };
@@ -227,12 +243,12 @@ describe('ensureNotPasswordField — CDP focus walk', () => {
       throw new Error(`unexpected command: ${method}`);
     });
 
-    await expect(ensureNotPasswordField(1, false, 'key_type')).resolves.toBeUndefined();
+    await expect(ensureNotPasswordField(1, false, 'key_type')).resolves.toBe(PAGE);
   });
 
   it('fails closed when any frame response is malformed', async () => {
     installCdpResponder((method) => {
-      if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'top' } } };
+      if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'top', url: PAGE } } };
       if (method === 'Accessibility.getFullAXTree') return { nodes: undefined };
       throw new Error(`unexpected command: ${method}`);
     });
@@ -242,11 +258,13 @@ describe('ensureNotPasswordField — CDP focus walk', () => {
     });
   });
 
-  it('skips every CDP probe only with the explicit allowPassword override', async () => {
-    installCdpResponder(() => {
-      throw new Error('must not be called');
+  it('lets a password field through only with the explicit allowPassword override', async () => {
+    installCdpResponder((method) => {
+      if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'top', url: PAGE } } };
+      if (method === 'Accessibility.getFullAXTree') return { nodes: [focusedAxNode(40)] };
+      return { node: { nodeName: 'INPUT', attributes: ['type', 'password'] } };
     });
-    await expect(ensureNotPasswordField(1, true, 'key_type')).resolves.toBeUndefined();
+    await expect(ensureNotPasswordField(1, true, 'key_type')).resolves.toBe(PAGE);
   });
 });
 
@@ -254,7 +272,7 @@ describe('key_type needs somewhere for the text to LAND', () => {
   /** One frame, one focused node, whatever DOM node the test names. */
   function focusOn(node: Record<string, unknown>): void {
     installCdpResponder((method, params) => {
-      if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'top' } } };
+      if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'top', url: PAGE } } };
       if (method === 'Accessibility.getFullAXTree') return { nodes: [focusedAxNode(10)] };
       if (method === 'DOM.describeNode') return { node };
       throw new Error(`unexpected command: ${method} ${JSON.stringify(params)}`);
@@ -292,7 +310,7 @@ describe('key_type needs somewhere for the text to LAND', () => {
     focusOn({ nodeName: 'INPUT', attributes: ['type', 'search'] });
     await expect(
       ensureFocusUsable(1, { allowPassword: false, requireTypable: true }, 'key_type'),
-    ).resolves.toBeUndefined();
+    ).resolves.toBe(PAGE);
   });
 
   it('still refuses a password field first, before the typable question', async () => {
@@ -315,7 +333,7 @@ describe('key_type needs somewhere for the text to LAND', () => {
     // Escape, arrow navigation and a site's own single-key shortcuts all work
     // against the document; requiring an editable target would break them.
     focusOn({ nodeName: 'BODY', attributes: [] });
-    await expect(ensureNotPasswordField(1, false, 'send_keys')).resolves.toBeUndefined();
+    await expect(ensureNotPasswordField(1, false, 'send_keys')).resolves.toBe(PAGE);
   });
 
   it('an unclassifiable node is still a probe failure, not a refusal to type', async () => {

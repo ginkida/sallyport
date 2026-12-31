@@ -161,7 +161,7 @@ def test_canonical_json_known_vector() -> None:
     # produce for the equivalent input. The vitest companion pins the same
     # vector. Do NOT change this string without updating both implementations.
     env = {
-        "v": 1,
+        "v": 2,
         "ts": 1700000000,
         "nonce": "AAAAAAAAAAAAAAAAAAAAAA==",
         "type": "tool_call",
@@ -171,7 +171,7 @@ def test_canonical_json_known_vector() -> None:
     expected = (
         '{"body":{"args":{"url":"https://example.com/"},"name":"navigate"},'
         '"id":"req1","nonce":"AAAAAAAAAAAAAAAAAAAAAA==","ts":1700000000,'
-        '"type":"tool_call","v":1}'
+        '"type":"tool_call","v":2}'
     )
     assert canonical_json(env) == expected
 
@@ -488,14 +488,14 @@ def test_known_cross_language_mac() -> None:
     Both implementations must produce these exact bytes."""
     secret = bytes(32)
     env = {
-        "v": 1,
+        "v": 2,
         "ts": 1700000000,
         "nonce": "AAAAAAAAAAAAAAAAAAAAAA==",
         "type": "tool_call",
         "id": "req1",
         "body": {"name": "navigate", "args": {"url": "https://example.com/"}},
     }
-    expected_mac = "/OcAjJGftRL4Aq+yomTyrqJCPIZWNINfGFYVbLUerM0="
+    expected_mac = "a9M3qisI/WGwthq1L3S21TpEm3hyLqWX7XcVJXjp8K4="
     mac = base64.b64encode(
         hmac.new(secret, canonical_json(env).encode(), hashlib.sha256).digest()
     ).decode()

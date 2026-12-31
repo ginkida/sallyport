@@ -48,8 +48,8 @@ import {
 } from './axtree.js';
 import { budgetLeft } from './budget.js';
 import { CALL_GROUP, cdp } from './cdp.js';
+import { readDocument } from './document-gate.js';
 import { BridgeError } from './errors.js';
-import { ensureAllowed } from './gates.js';
 import { buildSnapshotTree } from './snapshot.js';
 import { capText, READ_TEXT_FN, type CappedText } from './text.js';
 
@@ -81,9 +81,10 @@ export type ObserveResult = {
    * PARTIAL — what you were looking for may simply not be in it. */
   snapshotTruncated?: true;
   /** The page was not read, and why: `domain_not_allowed` (the tab ended up
-   * somewhere the allowlist does not cover — typically a redirect) or
-   * `tab_gone` (it closed between the action and the look). A closed set, so
-   * the model-facing schema can name both. */
+   * somewhere the allowlist does not cover — typically a redirect), `tab_gone`
+   * (it closed between the action and the look), `not_loaded` (the page it is
+   * on its way to has not arrived) or `budget`. A closed set, so the
+   * model-facing schema can name them all. */
   skipped?: 'domain_not_allowed' | 'tab_gone' | 'budget' | 'not_loaded';
   error?: string;
 };
@@ -166,26 +167,32 @@ export async function runObserve(
   spec: ObserveSpec,
   startedAt?: number,
 ): Promise<ObserveResult> {
-  const out: ObserveResult = {};
   // The action and its wait have spent the call's budget (budget.ts): a
   // snapshot now would run into the daemon's timeout and cost the action's own
   // answer. Report it; the agent can snapshot in its next call.
   if (budgetLeft(startedAt, Date.now()) === 0) return { skipped: 'budget' };
   // Gate the page we are ABOUT to read, not the one the tool was asked about.
   // A navigate to an allowlisted URL can land somewhere else entirely (SSO
-  // bounce, shortener, consent wall); every ordinary tool re-checks the tab's
-  // current url on its next call, and observing inside the action must not be
-  // the one path that skips that.
+  // bounce, shortener, consent wall), and a click can have STARTED a navigation
+  // the tab's url does not show yet; every ordinary tool re-checks the tab on
+  // its next call, and observing inside the action must not be the one path
+  // that skips that. `readDocument` also throws away what was read if the page
+  // changed under the read.
   try {
-    const tab = await chrome.tabs.get(tabId);
-    await ensureAllowed(tab.url);
+    return (await readDocument(tabId, startedAt, () => look(tabId, spec))).value;
   } catch (e) {
-    // Two causes, and the agent should be able to tell them apart: the page is
-    // off the allowlist, or the tab is simply gone. Anything else the gate can
-    // throw is still a refusal to read, so it reports as the gate refusal.
-    const gone = !(e instanceof BridgeError);
-    return { skipped: gone ? 'tab_gone' : 'domain_not_allowed' };
+    // The agent should be able to tell these apart: the tab is gone, the next
+    // page has not arrived, or the page is off the allowlist. Anything else the
+    // gate can throw is still a refusal to read, so it reports as the gate's.
+    if (!(e instanceof BridgeError) || e.code === 'tab_gone') return { skipped: 'tab_gone' };
+    const waiting = e.code === 'page_navigating' || e.code === 'page_changed';
+    return { skipped: waiting ? 'not_loaded' : 'domain_not_allowed' };
   }
+}
+
+/** The look itself. A failure is part of its answer, not a throw. */
+async function look(tabId: number, spec: ObserveSpec): Promise<ObserveResult> {
+  const out: ObserveResult = {};
   try {
     if (spec.snapshot) {
       const { tree, source, truncated } = await buildSnapshotTree(tabId, 'auto');

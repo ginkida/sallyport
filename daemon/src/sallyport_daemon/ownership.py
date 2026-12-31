@@ -46,12 +46,14 @@ EPOCH_ARG = "expectedEpoch"
 
 # Field injected into EVERY forwarded tool_call carrying the calling session's
 # short human label (see ``broker.py:sanitise_label``). Purely cosmetic: it
-# gives the extension something to write in the audit log and to group agent
-# windows by, so a human watching one browser driven by several sessions can
+# gives the extension something to write in the audit log so a human can
 # tell who did what. It is NOT an identity: it is peer-declared, so it must
 # never reach a gate. Ownership keys on the server-minted ``clientId``, which
 # never leaves the daemon.
 CLIENT_LABEL_ARG = "clientLabel"
+
+# Opaque per-connection grouping key for create-capable calls only.
+CLIENT_GROUP_ARG = "clientGroup"
 
 
 def _is_tab_id(value: Any) -> TypeGuard[int]:
@@ -272,8 +274,9 @@ def record_opened_tabs(
 
     That is safe because of where the ids come from, not because of which tool
     reported them: the extension adopts a tab only when its OPENER is one of its
-    own agent tabs, and this call had already passed ``ensure_owns`` on that
-    opener before it ran. So the only ownership this can grant is of a tab
+    own agent tabs and a call on that opener was running or had just ended (a tab
+    the person opens from it stays theirs), and this call had already passed
+    ``ensure_owns`` on that opener before it ran. So the only ownership this can grant is of a tab
     spawned by a tab the client already owned. A malformed or empty list records
     nothing."""
     if client_id is None or not isinstance(result, dict):

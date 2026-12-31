@@ -600,8 +600,7 @@ $('#capture-network').addEventListener('change', async () => {
 });
 
 $('#handle-dialogs').addEventListener('change', async () => {
-  // Takes effect on the next tool call — handleDialogs is re-read per attach,
-  // which lazily issues Page.enable for the driven tab when on.
+  // Enabling waits for the next attach. The worker revokes on every tab at once.
   await setSettings({ handleDialogs: ($('#handle-dialogs') as HTMLInputElement).checked });
 });
 

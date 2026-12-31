@@ -327,6 +327,21 @@ async def test_doctor_does_not_fail_on_live_broker(
     assert "Some checks FAILED" not in out
 
 
+async def test_doctor_fails_on_a_broker_from_before_a_protocol_change(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After an update the old broker lives on, and no new session can attach."""
+    import sallyport_daemon.__main__ as m
+
+    monkeypatch.setattr(m, "_probe_bind", lambda host, port: (False, "cannot bind: in use"))
+    monkeypatch.setattr(m, "_port_held_by_broker", lambda port, cfg: True)
+    monkeypatch.setattr(m, "_describe_port_holder", lambda port, cfg: [])
+    (tmp_path / "daemon-10086.pid").write_text('{"pid": 1, "version": "0.28.0", "mode": "broker"}')
+    ns = parse_args(["--secret-file", str(tmp_path / "s"), "--port", "10086", "doctor"])
+    assert await amain(ns) == 1
+    assert "doctor --stop-broker" in capsys.readouterr().out
+
+
 def test_shim_failure_message_names_causes_and_paths(tmp_path: Path) -> None:
     """A refused broker handshake surfaces as a bare BrokerError symptom; the
     shim message must translate it into the two real causes (secret mismatch,
@@ -396,7 +411,8 @@ class _FakeExt:
 
     async def __aenter__(self) -> _FakeExt:
         self.ws = await websockets.connect(self.url)
-        await self._send("hello", {"extensionVersion": "test"})
+        challenge = json.loads(await self.ws.recv())["nonce"]
+        await self._send("hello", {"challenge": challenge, "clientNonce": "n" * 24})
         ack = await self._recv()
         assert ack.type == "hello_ack"
         return self
@@ -765,6 +781,38 @@ async def test_broker_subcommand_serves_mcp_over_socket(
     assert not sock.exists()
 
 
+async def test_shim_oversize_request_reaches_its_sdk_caller(short_secret: Path) -> None:
+    """An error without the request id leaves ClientSession waiting forever."""
+    import sys
+
+    from mcp.client.session import ClientSession
+    from mcp.client.stdio import StdioServerParameters, stdio_client
+    from mcp.shared.exceptions import McpError
+
+    from sallyport_daemon.bridge import Bridge
+    from sallyport_daemon.broker import broker_socket_path, start_broker_server
+    from sallyport_daemon.framing import MAX_FRAME_BYTES
+
+    port = _free_port()
+    sock = broker_socket_path(port, short_secret.parent)
+    bridge = Bridge(secret=SECRET, host="127.0.0.1", port=port, broker_mode=True)
+    args = ["--no-broker", "--secret-file", str(short_secret), "--port", str(port)]
+    shim = StdioServerParameters(
+        command=sys.executable,
+        args=["-m", "sallyport_daemon", *args],
+        env={"PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")},
+    )
+    async with await start_broker_server(bridge, SECRET, sock), stdio_client(shim) as streams:
+        async with ClientSession(*streams) as session:
+            await asyncio.wait_for(session.initialize(), timeout=10)
+            call = session.call_tool("find", {"name": "x" * (MAX_FRAME_BYTES + 512)})
+            with pytest.raises(McpError, match="bad_args") as err:
+                await asyncio.wait_for(call, timeout=5)
+            assert err.value.error.code == -32602
+            result = await asyncio.wait_for(session.call_tool("status", {}), timeout=5)
+            assert not result.isError
+
+
 async def test_default_mode_attaches_to_running_broker_as_shim(
     capsys: pytest.CaptureFixture[str], short_secret: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -899,7 +947,69 @@ def test_find_sallyport_processes_filters() -> None:
 
 def test_find_sallyport_processes_excludes_self() -> None:
     procs = find_sallyport_processes(PS_OUTPUT, own_pid=100)
-    assert [p.pid for p in procs] == [200, 400]
+    assert [p.pid for p in procs] == [200]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "sallyport-daemon",
+        "/opt/venv/bin/sallyport-daemon --port 10087",
+        "/opt/python/Python.app/Contents/MacOS/Python /opt/homebrew/bin/sallyport-daemon --port 1",
+        "/opt/python/Python.app/Contents/MacOS/Python -m sallyport_daemon --host 127.0.0.1",
+        "python3.11 -u -X dev -m sallyport_daemon serve",
+        "/U/me/Library/Application Support/pipx/venvs/s/bin/python /U/me/bin/sallyport-daemon",
+        "uv run --directory /src/sallyport/daemon sallyport-daemon",
+        "/opt/homebrew/bin/uvx sallyport-daemon --port 10087",
+        "uv tool run --from /src/sallyport sallyport-daemon",
+        "pipx run --python=3.12 sallyport-daemon",
+        "uv run --frozen sallyport-daemon serve",
+        "uv run --project /src/sallyport --no-sync -- sallyport-daemon",
+    ],
+)
+def test_a_command_that_runs_the_daemon_is_recognised(command: str) -> None:
+    assert [p.pid for p in find_sallyport_processes(f"7 1 01:00 {command}\n", own_pid=1)] == [7]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "tail -f /home/me/.config/sallyport/sallyport-daemon.log",
+        "/usr/bin/vim /src/sallyport/daemon/src/sallyport_daemon/bridge.py",
+        "tmux new -s sallyport-daemon",
+        "/bin/bash -c while true; do sallyport-daemon doctor; done",
+        "python3 -m pytest daemon/tests -k sallyport_daemon",
+        "python3 watch.py sallyport-daemon",
+        "uv run --directory /src/sallyport-daemon python watch.py",
+        "uv run --directory sallyport-daemon python watch.py",
+        "uv run python watch.py sallyport-daemon",
+        "uv run --with sallyport-daemon python watch.py",
+        "uv run --an-option-we-do-not-know sallyport-daemon python watch.py",
+        "uv pip install sallyport-daemon",
+        "uv run --project",
+        "uv",
+        "python3 -m",
+        "rsync -a /src/sallyport_daemon host:",
+    ],
+)
+def test_kill_stale_spares_a_process_that_only_mentions_the_daemon(
+    command: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Orphaned like a leftover daemon, and its command line contains our name —
+    but it is somebody's log tail, editor or terminal session."""
+    import sallyport_daemon.__main__ as m
+
+    line = f"100 1 03:00:00 {command}\n"
+    killed: list[int] = []
+    monkeypatch.setattr(m, "_ps_snapshot", lambda: line)
+    monkeypatch.setattr(m, "_listening_pids", lambda port: [100])
+    monkeypatch.setattr(m.subprocess, "run", lambda *a, **k: _FakeRun(line))
+    monkeypatch.setattr(m.os, "kill", lambda pid, sig: killed.append(pid))
+    monkeypatch.setattr(m, "_pid_alive", lambda pid: False)
+    m._run_kill_stale()
+    assert m._terminate_stale_holder(10086, Path("/nonexistent")) is False
+    assert m._reverify_stale_orphan(100) is False
+    assert killed == []
 
 
 class _FakeRun:

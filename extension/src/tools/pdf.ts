@@ -13,6 +13,7 @@
  */
 
 import { attach, cdp } from './cdp.js';
+import { captureDocument } from './document-gate.js';
 import { BridgeError } from './errors.js';
 import { ensureAllowed } from './gates.js';
 import { resolveTab } from './tabs.js';
@@ -56,20 +57,22 @@ export function checkPdfSize(base64: string): void {
   }
 }
 
-export const printToPdf: Tool = async (args) => {
+export const printToPdf: Tool = async (args, ctx) => {
   const print = parsePrintArgs(args);
   const tab = await resolveTab(args);
   await ensureAllowed(tab.url);
   await attach(tab.id!);
-  const out = await cdp<{ data: string }>(tab.id!, 'Page.printToPDF', {
-    landscape: print.landscape,
-    printBackground: print.printBackground,
-    scale: print.scale,
-  });
+  const { value: out, url } = await captureDocument(tab.id!, ctx?.startedAt, () =>
+    cdp<{ data: string }>(tab.id!, 'Page.printToPDF', {
+      landscape: print.landscape,
+      printBackground: print.printBackground,
+      scale: print.scale,
+    }),
+  );
   checkPdfSize(out.data);
   return {
     tabId: tab.id,
-    url: tab.url,
+    url,
     data: { pdfBase64: out.data, base64Length: out.data.length },
   };
 };

@@ -1,4 +1,6 @@
+import type { Settings } from '../storage.js';
 import { setConsoleCaptureAllowed } from './console-capture.js';
+import { restoreDialogCaptureSetting, setDialogCaptureAllowed } from './dialog-capture.js';
 import { setNetworkCaptureAllowed } from './network-capture.js';
 
 /** React to the popup flipping a capture setting.
@@ -17,8 +19,8 @@ export function onSettingsChanged(
   area: string,
 ): void {
   if (area !== 'local' || !('sallyport_settings' in changes)) return;
-  const settings = changes.sallyport_settings?.newValue as
-    { captureConsole?: unknown; captureNetwork?: unknown } | undefined;
+  const settings = changes.sallyport_settings?.newValue as Partial<Settings> | undefined;
+  setDialogCaptureAllowed(!!settings?.handleDialogs && !settings.paused);
   setConsoleCaptureAllowed(!!settings?.captureConsole);
   setNetworkCaptureAllowed(!!settings?.captureNetwork);
 }
@@ -29,5 +31,6 @@ export function onSettingsChanged(
 export function installCaptureSettingsListener(): void {
   if (typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
     chrome.storage.onChanged.addListener(onSettingsChanged);
+    void restoreDialogCaptureSetting();
   }
 }

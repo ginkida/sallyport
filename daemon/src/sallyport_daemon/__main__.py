@@ -35,6 +35,7 @@ from typing import Any
 from .bridge import Bridge, ExtensionNotConnected, ToolError
 from .broker import (
     MAX_BROKER_CLIENTS,
+    SHIM_LINE_LIMIT,
     BrokerError,
     BrokerState,
     acquire_broker_lock,
@@ -52,7 +53,6 @@ from .broker import (
     start_broker_server,
     unlink_socket_if_ours,
 )
-from .framing import MAX_FRAME_BYTES
 from .mcp_server import TOOLS, run_stdio
 from .pidfile import (
     pidfile_path,
@@ -63,7 +63,7 @@ from .pidfile import (
     status_path,
     write_pidfile,
 )
-from .protocol import ProtocolError, Signer
+from .protocol import PROTOCOL_VERSION, ProtocolError, Signer
 from .secret import DEFAULT_PATH, check_perms, encode_b64, load_or_create
 
 DEFAULT_HOST = "127.0.0.1"
@@ -106,7 +106,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         default=None,
         help=(
             "Cosmetic name for this session in the extension's audit log and agent "
-            "window (default: the current directory's name). Not a credential."
+            "tab list (default: the current directory's name). Not a credential."
         ),
     )
 
@@ -337,17 +337,67 @@ def parse_ps_line(line: str) -> ProcInfo | None:
     return ProcInfo(pid=pid, ppid=ppid, etime=parts[2], command=parts[3].strip())
 
 
+_INTERPRETER = re.compile(r"(python|pypy)[\w.-]*", re.IGNORECASE)
+_LAUNCHERS = frozenset({"uv", "uvx", "pipx"})
+# Their options that take a value, as far as they occur with this daemon.
+_LAUNCHER_OPTIONS = frozenset(
+    {"--directory", "--project", "--python", "-p", "--from", "--spec", "--with", "--env-file"}
+)
+_LAUNCHER_FLAGS = frozenset(
+    {"--", "--frozen", "--locked", "--no-sync", "--no-project", "--isolated", "--offline"}
+    | {"--quiet", "-q", "--verbose", "-v", "--no-cache"}
+)
+_LAUNCHER_KNOWN = _LAUNCHER_OPTIONS | _LAUNCHER_FLAGS
+
+
+def _is_daemon_command(command: str) -> bool:
+    """True if a ps command line RUNS this daemon: the ``sallyport-daemon``
+    script itself, ``python [flags] <path>/sallyport-daemon``, ``python [flags]
+    -m sallyport_daemon``, or a package runner starting the script.
+
+    What matters is the program, not a mention of it: `tail -f
+    sallyport-daemon.log`, an editor holding one of our files or a tmux session
+    named after us can be re-parented to PID 1 too, and the callers SIGTERM what
+    this accepts. A miss only means a leftover is reported as a foreign process
+    instead of being cleaned up."""
+    # ps joins argv with spaces, so a path containing one falls apart. The one
+    # that occurs in practice is macOS's own (pipx keeps its venvs there).
+    argv = command.replace("Application Support", "ApplicationSupport").split()
+    if not argv:
+        return False
+    names = [os.path.basename(arg) for arg in argv]
+    if names[0] in _LAUNCHERS:
+        # The program a runner starts, not a directory or a package it is given:
+        # `uv run --directory ~/sallyport-daemon python watch.py` is not ours.
+        i = 1
+        while argv[i : i + 1] in (["tool"], ["run"]):
+            i += 1
+        unsure = False
+        while i < len(argv) and argv[i].startswith("-"):
+            # Behind an option we do not know it may be that option's value.
+            unsure = argv[i] not in _LAUNCHER_KNOWN and "=" not in argv[i]
+            i += 2 if argv[i] in _LAUNCHER_OPTIONS else 1
+        return argv[i : i + 1] == ["sallyport-daemon"] and not unsure
+    i = 0
+    if _INTERPRETER.fullmatch(names[0]):
+        i = 1
+        while i < len(argv) and argv[i].startswith("-") and argv[i] != "-m":
+            i += 2 if argv[i] in ("-X", "-W") else 1
+        if argv[i : i + 1] == ["-m"]:
+            return argv[i + 1 : i + 2] == ["sallyport_daemon"]
+    return names[i : i + 1] == ["sallyport-daemon"]
+
+
 def find_sallyport_processes(ps_output: str, own_pid: int) -> list[ProcInfo]:
     """Filter ``ps -axo pid=,ppid=,etime=,command=`` output down to other
-    sallyport-daemon processes (covers both the console script and
-    ``python -m sallyport_daemon``). Pure, so it is unit-testable against
-    literal ps output."""
+    sallyport-daemon processes (``_is_daemon_command``). Pure, so it is
+    unit-testable against literal ps output."""
     out: list[ProcInfo] = []
     for line in ps_output.splitlines():
         info = parse_ps_line(line)
         if info is None or info.pid == own_pid:
             continue
-        if "sallyport-daemon" in info.command or "sallyport_daemon" in info.command:
+        if _is_daemon_command(info.command):
             out.append(info)
     return out
 
@@ -358,8 +408,8 @@ def _is_broker_command(command: str) -> bool:
     it re-parents to PID 1 and looks orphaned — but it is orphan-BY-DESIGN and
     must never be auto-reaped out from under its attached sessions. Matched on a
     standalone ``broker`` argv token (not a substring) so a path component can't
-    trip it; conservative — a miss only means we'd decline to auto-kill, never
-    that we'd wrongly kill a real broker."""
+    trip it. A false hit only spares a leftover; a MISS would let the reapers
+    kill a real broker, which is why ``broker_spawn_argv`` keeps the token."""
     return "broker" in command.split()
 
 
@@ -418,8 +468,11 @@ def _reverify_stale_orphan(pid: int) -> bool:
         info = parse_ps_line(line)
         if info is None or info.pid != pid:
             continue
-        is_sallyport = "sallyport-daemon" in info.command or "sallyport_daemon" in info.command
-        return is_sallyport and info.orphaned and not _is_broker_command(info.command)
+        return (
+            _is_daemon_command(info.command)
+            and info.orphaned
+            and not _is_broker_command(info.command)
+        )
     return False
 
 
@@ -848,8 +901,18 @@ def _run_doctor(args: argparse.Namespace, secret: bytes, created: bool, secret_p
     # POSITIVELY-identified broker relaxes the check; an unknown/foreign holder
     # still fails.
     if not port_ok and _port_held_by_broker(args.port, secret_path.parent):
+        # `protocol` is missing from the pidfile of a daemon that spoke 1.
+        recorded = read_pidfile(pidfile_path(secret_path.parent, args.port)) or {}
+        spoken = recorded.get("protocol", 1) if recorded else PROTOCOL_VERSION
         checks.append(
             (True, f"port {args.port} held by your broker — new sessions auto-attach as shims")
+            if spoken == PROTOCOL_VERSION
+            else (
+                False,
+                f"port {args.port} held by a broker of another Sallyport version (wire protocol "
+                f"{spoken}, this one speaks {PROTOCOL_VERSION}) — new sessions cannot attach; "
+                "stop it with `sallyport-daemon doctor --stop-broker`",
+            )
         )
     else:
         checks.append((port_ok, port_msg))
@@ -1076,8 +1139,8 @@ def auto_broker_enabled(args: argparse.Namespace) -> bool:
 
 def session_label(args: argparse.Namespace) -> str | None:
     """This session's cosmetic name: --session-label, else the working
-    directory's name. Shown in the extension's audit log and used to group the
-    session's tabs into their own window. Never a credential."""
+    directory's name. Shown in the extension's audit log and agent tab list.
+    Never a credential."""
     explicit = getattr(args, "session_label", None)
     if explicit is not None:
         return sanitise_label(explicit)
@@ -1112,8 +1175,8 @@ def broker_spawn_argv(args: argparse.Namespace) -> list[str]:
       * it must contain a STANDALONE ``broker`` token, or ``_is_broker_command``
         stops recognising it and ``doctor --kill-stale`` reaps a live broker out
         from under every attached session;
-      * it must contain ``sallyport_daemon``/``sallyport-daemon``, or
-        ``find_sallyport_processes`` cannot see it at all.
+      * it must run ``-m sallyport_daemon`` or the ``sallyport-daemon`` script,
+        or ``find_sallyport_processes`` cannot see it at all.
     Using ``sys.executable -m`` satisfies both and works when the console script
     isn't on PATH (a GUI-launched Claude Code often has a minimal PATH).
     """
@@ -1246,12 +1309,7 @@ async def _open_stdio_streams() -> tuple[asyncio.StreamReader, asyncio.StreamWri
     binary buffers (``.buffer``) so byte framing stays exact and no text codec
     sits in the path."""
     loop = asyncio.get_running_loop()
-    # Match the frame cap (invariant #6), NOT asyncio's 64 KiB default: a single
-    # MCP request line can legitimately exceed 64 KiB (a large `evaluate` script,
-    # a long `fill`/`send_keys` value). With the default, readline() raises
-    # LimitOverrunError mid-relay and the shim would die silently; standalone
-    # (the SDK's own stdio reader) has no such cap, so this keeps broker at parity.
-    reader = asyncio.StreamReader(limit=MAX_FRAME_BYTES)
+    reader = asyncio.StreamReader(limit=SHIM_LINE_LIMIT)
     await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin.buffer)
     transport, protocol = await loop.connect_write_pipe(
         asyncio.streams.FlowControlMixin, sys.stdout.buffer
@@ -1268,11 +1326,12 @@ def _shim_failure_message(err: BrokerError, *, sock_path: Path, secret_path: Pat
     'broker closed before hello_ack'."""
     return (
         f"Sallyport: could not attach to the broker at {sock_path} ({err}). "
-        f"Two usual causes: (1) the broker was started with a different secret "
+        f"Three usual causes: (1) the broker was started with a different secret "
         f"than this session reads from {secret_path} — align them (copy the "
         f"broker's secret, or delete it so both regenerate together); (2) the "
         f"broker is at its client cap (MAX_BROKER_CLIENTS={MAX_BROKER_CLIENTS}) — "
-        f"free a slot. The broker owns the port, so this session can't start "
+        f"free a slot; (3) it was started by another Sallyport version, before an "
+        f"update — stop it. The broker owns the port, so this session can't start "
         f"standalone; fix the cause and retry, or stop it with "
         f"`sallyport-daemon doctor --stop-broker` to run standalone."
     )

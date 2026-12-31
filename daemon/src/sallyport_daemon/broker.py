@@ -40,7 +40,7 @@ try:
 except ImportError:  # pragma: no cover - POSIX-only; Windows has neither this nor AF_UNIX
     fcntl = None  # type: ignore[assignment]
 
-from .framing import FramingError, read_frame, write_frame
+from .framing import MAX_FRAME_BYTES, FramingError, read_frame, write_frame
 from .protocol import Envelope, ProtocolError, Signer
 from .secret import DEFAULT_PATH
 
@@ -65,8 +65,12 @@ MAX_BROKER_CLIENTS = 16
 # client cap so a legitimate burst of concurrent sign-ons is never refused.
 MAX_PENDING_HANDSHAKES = MAX_BROKER_CLIENTS * 4
 
-# Cap on the client-declared session label. Cosmetic only (audit rows, agent
-# window grouping), but it is peer-supplied text that ends up in the extension's
+# Leave bounded headroom to parse the id of an oversized stdin request.
+# The SDK cannot deliver an error with a null id to the waiting caller.
+SHIM_LINE_LIMIT = 2 * MAX_FRAME_BYTES
+
+# Cap on the client-declared session label. Cosmetic only (audit rows, popup
+# tab list), but it is peer-supplied text that ends up in the extension's
 # persisted audit log, so it is length- and charset-bounded like any other
 # untrusted string that crosses the wire.
 MAX_LABEL_CHARS = 24
@@ -181,18 +185,20 @@ def _dump_json(obj: dict[str, Any]) -> bytes:
 _JSONRPC_INTERNAL_ERROR = -32603
 
 
-def _unserialisable_error(body: dict[str, Any]) -> dict[str, Any] | None:
-    """A minimal JSON-RPC error response echoing ``body``'s id, for when the real
-    response can't be canonically signed — so the client gets an error instead of
-    a dropped connection. None when ``body`` carries no id (a notification: there
-    is nothing to answer, just skip it)."""
+def _unserialisable_error(
+    body: dict[str, Any],
+    message: str = "unserialisable_result",
+    code: int = _JSONRPC_INTERNAL_ERROR,
+) -> dict[str, Any] | None:
+    """Answer a message that can't be signed or framed with its own JSON-RPC
+    error. Skip notifications, which have no id and expect no reply."""
     request_id = body.get("id")
     if request_id is None:
         return None
     return {
         "jsonrpc": "2.0",
         "id": request_id,
-        "error": {"code": _JSONRPC_INTERNAL_ERROR, "message": "unserialisable_result"},
+        "error": {"code": code, "message": message},
     }
 
 
@@ -316,22 +322,26 @@ async def mcp_socket_streams(
                     )
                     try:
                         frame = _dump_json(signer.sign(Envelope(type="mcp", body=body)))
-                    except ProtocolError:
-                        # Body holds a value canonical JSON can't sign. Don't tear
-                        # the session down (it would strand every in-flight request
-                        # on this connection) — answer this one with a JSON-RPC
-                        # error carrying the same id; skip a notification (no id).
-                        err = _unserialisable_error(body)
+                        await write_frame(writer, frame)
+                    except (ProtocolError, RecursionError, FramingError) as exc:
+                        # The MCP text block can escape an already-escaped result
+                        # past the cap. Framing, like signing, fails before writing
+                        # any bytes, so this request alone can get a small error.
+                        message = (
+                            "result_too_large"
+                            if isinstance(exc, FramingError)
+                            else "unserialisable_result"
+                        )
+                        err = _unserialisable_error(body, message)
                         if err is None:
                             continue
                         try:
                             frame = _dump_json(signer.sign(Envelope(type="mcp", body=err)))
-                        except ProtocolError:  # pragma: no cover - id itself illegal
+                            await write_frame(writer, frame)
+                        except (ProtocolError, FramingError):  # id itself illegal or too large
                             continue
-                    try:
-                        await write_frame(writer, frame)
-                    except (OSError, FramingError):
-                        break
+        except OSError:
+            writer.close()  # wake the reader too, so the connection releases its slot
         except anyio.ClosedResourceError:  # pragma: no cover - producer hung up
             pass
 
@@ -823,26 +833,48 @@ async def run_shim(
         raise BrokerError("broker hello_ack failed verification") from exc
     _warn_on_version_skew((ack_env.body or {}).get("version"))
 
-    async def pump_up() -> None:  # Claude Code -> broker
+    async def pump_up() -> str:  # stdin -> broker
+        overlong = False
         while True:
             try:
-                line = await cc_reader.readline()
-            except ValueError:
-                # A line longer than the reader's limit (LimitOverrunError, raised
-                # as ValueError) — beyond the frame cap, so it can't be relayed.
-                # Stop the relay cleanly rather than letting it crash the shim.
-                break
-            if not line:
-                break
+                line = await cc_reader.readuntil()
+            except asyncio.LimitOverrunError as exc:
+                # Discard through the newline, even across reads. readline()
+                # would lose track of whether the next chunk is still this line.
+                await cc_reader.readexactly(exc.consumed)
+                overlong = True
+                continue
+            except asyncio.IncompleteReadError as exc:
+                line = exc.partial
+                if not line and not overlong:
+                    return "client"
+            if overlong:
+                overlong = False
+                # No intact JSON to recover an id from (JSON-RPC parse error).
+                error = {"code": -32700, "message": "bad_args: request line too large"}
+                cc_writer.write(_dump_json({"jsonrpc": "2.0", "id": None, "error": error}) + b"\n")
+                await cc_writer.drain()
+                continue
             try:
                 msg = json.loads(line)
-            except ValueError:
+            except (ValueError, RecursionError):
                 continue  # not JSON — drop, like the SDK's stdin reader
             try:
                 env = signer.sign(Envelope(type="mcp", body=msg))
                 await write_frame(sock_writer, _dump_json(env))
-            except (OSError, FramingError, ProtocolError):
-                break
+            except (ProtocolError, RecursionError, FramingError) as exc:
+                if not isinstance(msg, dict):
+                    continue
+                reason = (
+                    "request too large" if isinstance(exc, FramingError) else "not serialisable"
+                )
+                err = _unserialisable_error(msg, f"bad_args: {reason}", -32602)
+                if err is not None:
+                    # ASCII escapes work even if the bad string was the id.
+                    cc_writer.write(json.dumps(err).encode() + b"\n")
+                    await cc_writer.drain()
+            except OSError:
+                return "broker"
 
     async def pump_down() -> None:  # broker -> Claude Code
         while True:
@@ -868,15 +900,9 @@ async def run_shim(
     down = asyncio.create_task(pump_down())
     try:
         done, _ = await asyncio.wait({up, down}, return_when=asyncio.FIRST_COMPLETED)
-        # Whichever pump ended first tells us who hung up: `up` draining means
-        # Claude Code closed our stdin (normal); `down` draining means the
-        # broker's socket EOF'd (it died or was killed) and this session now has
-        # no browser tools at all.
-        # Prefer "broker" when BOTH pumps completed: `pump_up` also breaks on an
-        # OSError writing to the broker socket, which is exactly what happens if
-        # the broker dies while Claude Code is mid-request — reporting that as a
-        # clean client exit is the silent-0 this distinction exists to avoid.
-        return "broker" if down in done else "client"
+        # Only stdin EOF is a normal client exit. Prefer "broker" if both
+        # pumps completed, including a failed write during a broker shutdown.
+        return "broker" if down in done else up.result()
     finally:
         for task in (up, down):
             task.cancel()

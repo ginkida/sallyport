@@ -374,7 +374,7 @@
   {
     "name": "envelope_tool_call",
     "input": {
-      "v": 1,
+      "v": 2,
       "ts": 1700000000,
       "nonce": "AAAAAAAAAAAAAAAAAAAAAA==",
       "type": "tool_call",
@@ -386,13 +386,13 @@
         }
       }
     },
-    "canonical": "{\"body\":{\"args\":{\"url\":\"https://example.com/\"},\"name\":\"navigate\"},\"id\":\"req1\",\"nonce\":\"AAAAAAAAAAAAAAAAAAAAAA==\",\"ts\":1700000000,\"type\":\"tool_call\",\"v\":1}",
-    "mac_b64": "/OcAjJGftRL4Aq+yomTyrqJCPIZWNINfGFYVbLUerM0="
+    "canonical": "{\"body\":{\"args\":{\"url\":\"https://example.com/\"},\"name\":\"navigate\"},\"id\":\"req1\",\"nonce\":\"AAAAAAAAAAAAAAAAAAAAAA==\",\"ts\":1700000000,\"type\":\"tool_call\",\"v\":2}",
+    "mac_b64": "a9M3qisI/WGwthq1L3S21TpEm3hyLqWX7XcVJXjp8K4="
   },
   {
     "name": "envelope_tool_result_ok",
     "input": {
-      "v": 1,
+      "v": 2,
       "ts": 1700000001,
       "nonce": "BBBBBBBBBBBBBBBBBBBBBB==",
       "type": "tool_result",
@@ -405,13 +405,13 @@
         }
       }
     },
-    "canonical": "{\"body\":{\"data\":{\"tabId\":7,\"url\":\"https://example.com/\"},\"ok\":true},\"id\":\"req1\",\"nonce\":\"BBBBBBBBBBBBBBBBBBBBBB==\",\"ts\":1700000001,\"type\":\"tool_result\",\"v\":1}",
-    "mac_b64": "z8AmbuQxxdvXp2Wpe3XWkW7zWXiZJfK7qBnLdXomaT4="
+    "canonical": "{\"body\":{\"data\":{\"tabId\":7,\"url\":\"https://example.com/\"},\"ok\":true},\"id\":\"req1\",\"nonce\":\"BBBBBBBBBBBBBBBBBBBBBB==\",\"ts\":1700000001,\"type\":\"tool_result\",\"v\":2}",
+    "mac_b64": "nbv2WYHwj2HmWqPBwCwRnApF7ihaxyq1GOlcI8kbAT8="
   },
   {
     "name": "envelope_tool_result_error",
     "input": {
-      "v": 1,
+      "v": 2,
       "ts": 1700000002,
       "nonce": "CCCCCCCCCCCCCCCCCCCCCC==",
       "type": "tool_result",
@@ -422,7 +422,7 @@
         "code": "domain_not_allowed"
       }
     },
-    "canonical": "{\"body\":{\"code\":\"domain_not_allowed\",\"error\":\"evil.com is not in the allowlist\",\"ok\":false},\"id\":\"req2\",\"nonce\":\"CCCCCCCCCCCCCCCCCCCCCC==\",\"ts\":1700000002,\"type\":\"tool_result\",\"v\":1}",
-    "mac_b64": "iunRckHPHuTGmdVKFwNvb/C3PWKPJuMB9fTMgMFUnSI="
+    "canonical": "{\"body\":{\"code\":\"domain_not_allowed\",\"error\":\"evil.com is not in the allowlist\",\"ok\":false},\"id\":\"req2\",\"nonce\":\"CCCCCCCCCCCCCCCCCCCCCC==\",\"ts\":1700000002,\"type\":\"tool_result\",\"v\":2}",
+    "mac_b64": "ZL4GJ5EsZ+rA5iGal++Mgd0VIzKq8lui7WAhfoUtyCI="
   }
 ]

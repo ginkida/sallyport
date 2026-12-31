@@ -172,6 +172,24 @@ describe('runTool reports tabs the PAGE opened', () => {
     expect(out.openedTabs).toEqual([{ tabId: 6, epoch: expect.any(String) }]);
   });
 
+  it('brackets the call, a failing one included', async () => {
+    const epoch = mintEpoch(5, 'writer');
+    const later = Date.now() + 60_000;
+    clickStub.mockImplementationOnce(async () => {
+      expect(adoptOpenedTab(6, 5, 'https://a.example/', later)).toBe(true);
+      throw new Error('boom');
+    });
+    await expect(runTool('click', { tabId: 5, expectedEpoch: epoch })).rejects.toThrow('boom');
+    expect(adoptOpenedTab(7, 5, 'https://b.example/', later)).toBe(false);
+  });
+
+  it('a call that only reads is no reason to adopt a tab', async () => {
+    const epoch = mintEpoch(5, 'writer');
+    await runTool('snapshot', { tabId: 5, expectedEpoch: epoch }).catch(() => undefined);
+    // Cmd-clicked by the person a moment after the agent looked at the page.
+    expect(adoptOpenedTab(6, 5, 'https://a.example/')).toBe(false);
+  });
+
   it('says nothing when the page opened nothing', async () => {
     const epoch = mintEpoch(5, 'writer');
     const out = (await runTool('click', { tabId: 5, expectedEpoch: epoch })) as {

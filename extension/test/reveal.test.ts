@@ -10,7 +10,7 @@
  * it stays pinned, and that the loop's discarded passes cost the agent no ids.
  */
 
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { CALL_GROUP } from '../src/tools/cdp.js';
 
@@ -205,11 +205,15 @@ describe('reveal with an @eN container', () => {
   });
 
   it('refuses the pinned container once the page navigated mid-reveal, before scrolling a node of the new page', async () => {
-    // Per pass: one frame-tree read stamps the pass's snapshot, one checks the
-    // container's resolve. The document changes on the SECOND pass's check —
+    // Per pass: the snapshot is stamped by one frame-tree read between the two
+    // that prove it came from one document, and one more checks the container's
+    // resolve. The document changes on the SECOND pass's check —
     // after a cross-process navigation the old backendNodeId still resolves
     // (the mock answers resolveNode happily), to a node of the NEW document.
-    const sent = installChrome({ foundAtStep: 99, loaders: [LOADER, LOADER, LOADER, 'L2'] });
+    const sent = installChrome({
+      foundAtStep: 99,
+      loaders: [...Array<string>(7).fill(LOADER), 'L2'],
+    });
     await allowChat();
     const container = '@' + newRef(TAB, CONTAINER_BACKEND_ID, 'list', 'messages', LOADER);
 
@@ -381,6 +385,32 @@ describe('standalone polls spend what the CALL has left, and survive a navigatio
     );
     expect(res.data).toMatchObject({ total: 0, budgetLimited: true });
     expect(Date.now() - t0).toBeLessThan(5_000);
+  });
+
+  it('find answers from its last poll when a late timer used up the budget', async () => {
+    installChrome({ foundAtStep: 99 });
+    await allowChat();
+    const { find } = await import('../src/tools/find.js');
+    const now = Date.now;
+    const timer = globalThis.setTimeout;
+    let late = 0;
+    vi.spyOn(Date, 'now').mockImplementation(() => now() + late);
+    vi.stubGlobal('setTimeout', (fn: () => void) =>
+      timer(() => {
+        late += 2_000;
+        fn();
+      }, 0),
+    );
+    try {
+      const res = await find(
+        { role: 'button', name: 'Older', mode: 'a11y', timeoutMs: 30_000, tabId: TAB },
+        { startedAt: now() - 49_000 },
+      );
+      expect(res.data).toMatchObject({ total: 0, budgetLimited: true });
+    } finally {
+      vi.mocked(Date.now).mockRestore();
+      vi.stubGlobal('setTimeout', timer);
+    }
   });
 
   it('a batched find flags the budget cut too', async () => {

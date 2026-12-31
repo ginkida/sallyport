@@ -51,7 +51,7 @@ function defaults(method: string): unknown {
       // FILL_CLEAR_FN's answer: focus landed on the target.
       return { result: { value: { tag: 'INPUT', focused: true } } };
     case 'Page.getFrameTree':
-      return { frameTree: { frame: { id: 'top' } } };
+      return { frameTree: { frame: { id: 'top', url: URL_ } } };
     default:
       return {};
   }
@@ -266,7 +266,12 @@ describe('key_type / send_keys: an unanswered per-frame AX walk fails closed', (
     const { runTool, FOCUS_PROBE_DEADLINE_MS } = await load();
     override = (method, params, source) => {
       if (method === 'Page.getFrameTree') {
-        return { frameTree: { frame: { id: 'top' }, childFrames: [{ frame: { id: 'oopif' } }] } };
+        return {
+          frameTree: {
+            frame: { id: 'top', url: URL_ },
+            childFrames: [{ frame: { id: 'oopif', url: 'https://app.example.com/in' } }],
+          },
+        };
       }
       if (method === 'Accessibility.getFullAXTree' && source.sessionId === 'child') {
         return new Promise(() => {});
@@ -313,7 +318,7 @@ describe('the deadline never exceeds what the call has left', () => {
     const startedAt = Date.now() - CALL_BUDGET_MS;
     const call = track(keyType({ tabId: TAB, text: 'x' }, { startedAt }));
     await vi.advanceTimersByTimeAsync(0);
-    expect(call.error).toMatchObject({ code: 'focus_probe_failed' });
+    expect(call.error).toMatchObject({ code: 'page_navigating' });
     expect(sent('Accessibility.getFullAXTree')).toHaveLength(0);
     expect(sent('Input.insertText')).toHaveLength(0);
   });

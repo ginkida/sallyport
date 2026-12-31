@@ -1,6 +1,7 @@
 import { isAgentWindow } from './agent-window.js';
 import { attach, CALL_GROUP, cdp, getEmulatedDsf } from './cdp.js';
 import { computeClip, pixelScale, type PixelScale, type Region } from './clip.js';
+import { captureDocument } from './document-gate.js';
 import { BridgeError } from './errors.js';
 import { ensureAllowed } from './gates.js';
 import { assertBringToFrontAllowed } from './ownership.js';
@@ -203,7 +204,7 @@ async function readPixelScale(tabId: number, metrics: LayoutMetrics): Promise<Pi
   return pixelScale(zoom, Math.max(browserOwned ?? 0, fromPage) || undefined);
 }
 
-export const screenshot: Tool = async (args) => {
+export const screenshot: Tool = async (args, ctx) => {
   const region = parseRegion(args.region);
   const maxWidth = parseMaxWidth(args.maxWidth);
   const bringToFront = args.bringToFront === true;
@@ -223,33 +224,35 @@ export const screenshot: Tool = async (args) => {
   const params: Record<string, unknown> = { format };
   if (format === 'jpeg') params.quality = typeof args.quality === 'number' ? args.quality : 80;
 
-  // A clip DOES make Chrome resize the widget browser-side
-  // (page_handler.cc SetSize + restore), but it applies a compensating device
-  // emulation at the same time, so the page does NOT observe a reflow or a
-  // `resize` event. Checked against Chrome 150 — an earlier version of this
-  // comment claimed the opposite and was wrong. Don't warn agents off `region`
-  // or `maxWidth` on that basis.
-  if (region || maxWidth !== null) {
-    const metrics = await cdp<LayoutMetrics>(tab.id!, 'Page.getLayoutMetrics');
-    const vv = metrics.cssVisualViewport ?? metrics.cssLayoutViewport;
-    if (!vv) throw new BridgeError('bad_args', 'screenshot: could not read viewport metrics');
-    const clip = computeClip(
-      { pageX: vv.pageX, pageY: vv.pageY, width: vv.clientWidth, height: vv.clientHeight },
-      region,
-      maxWidth,
-      await readPixelScale(tab.id!, metrics),
-    );
-    if (!clip) {
-      throw new BridgeError('bad_args', 'screenshot: region is entirely outside the viewport');
+  const { value: out, url } = await captureDocument(tab.id!, ctx?.startedAt, async () => {
+    // A clip DOES make Chrome resize the widget browser-side
+    // (page_handler.cc SetSize + restore), but it applies a compensating device
+    // emulation at the same time, so the page does NOT observe a reflow or a
+    // `resize` event. Checked against Chrome 150 — an earlier version of this
+    // comment claimed the opposite and was wrong. Don't warn agents off `region`
+    // or `maxWidth` on that basis.
+    if (region || maxWidth !== null) {
+      const metrics = await cdp<LayoutMetrics>(tab.id!, 'Page.getLayoutMetrics');
+      const vv = metrics.cssVisualViewport ?? metrics.cssLayoutViewport;
+      if (!vv) throw new BridgeError('bad_args', 'screenshot: could not read viewport metrics');
+      const clip = computeClip(
+        { pageX: vv.pageX, pageY: vv.pageY, width: vv.clientWidth, height: vv.clientHeight },
+        region,
+        maxWidth,
+        await readPixelScale(tab.id!, metrics),
+      );
+      if (!clip) {
+        throw new BridgeError('bad_args', 'screenshot: region is entirely outside the viewport');
+      }
+      params.clip = clip;
     }
-    params.clip = clip;
-  }
 
-  const out = await captureWithDeadline(tab.id!, params);
+    return await captureWithDeadline(tab.id!, params);
+  });
   checkScreenshotSize(out.data);
   return {
     tabId: tab.id,
-    url: tab.url,
+    url,
     data: { format, data: out.data, dataLength: out.data.length },
   };
 };

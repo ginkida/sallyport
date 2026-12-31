@@ -5,7 +5,7 @@
  * every popup open gets slower until Chrome storage starts refusing writes.
  */
 
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   AUDIT_LIMIT,
   DEFAULT_SERVER_URL,
@@ -135,6 +135,41 @@ describe('settings', () => {
     await setSettings({ paused: true });
     s = await getSettings();
     expect(s.keepAwake).toBe(false); // preserved, not reset to the default
+  });
+
+  it('serialises popup and worker patches across separate module instances', async () => {
+    const { store } = installChromeMock();
+    store.set('sallyport_settings', { handleDialogs: true, futureSetting: 42 });
+    vi.resetModules();
+    const worker = await import('../src/storage.js');
+    let tail = Promise.resolve();
+    const request = vi.fn((_key: string, write: () => Promise<void>) => (tail = tail.then(write)));
+    vi.stubGlobal('navigator', { locks: { request } });
+    try {
+      await Promise.all([
+        setSettings({ handleDialogs: false }),
+        worker.setSettings({ paused: true }),
+      ]);
+      expect(store.get('sallyport_settings')).toEqual({
+        handleDialogs: false,
+        paused: true,
+        futureSetting: 42,
+      });
+      expect(request).toHaveBeenCalledTimes(2);
+      expect(request.mock.calls[0][0]).toBe(request.mock.calls[1][0]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('preserves concurrent changes without Web Locks in the test environment', async () => {
+    vi.stubGlobal('navigator', undefined);
+    try {
+      await Promise.all([setSettings({ captureConsole: true }), setSettings({ keepAwake: false })]);
+      expect(await getSettings()).toMatchObject({ captureConsole: true, keepAwake: false });
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
 

@@ -271,18 +271,60 @@ describe('releaseTabs — the destructive path', () => {
     }
   });
 
-  it('refuses to close on an epoch MISMATCH and hands the tab back instead', async () => {
+  it('leaves the new owner completely alone on an epoch mismatch', async () => {
     // A recycled id: we minted a fresh epoch for tab 7, the disconnecting
     // client names the stale one it recorded before the browser restarted.
     const calls = installChromeMock();
-    mintEpoch(7);
+    const current = mintEpoch(7);
     await setSettings({ keepAgentTabsOnDisconnect: false });
 
     const res = await releaseTabs({ tabs: [{ tabId: 7, epoch: 'stale-epoch' }] });
 
-    expect(res.data).toEqual({ released: 1, closed: 0 });
+    expect(res.data).toEqual({ released: 0, closed: 0 });
     expect(calls.removed).toEqual([]); // the live tab of another session survives
-    expect(getEpoch(7)).toBeDefined();
+    expect(calls.detached).toEqual([]);
+    expect(calls.updated).toEqual([]);
+    expect(agentTabInfo()).toMatchObject([{ epoch: current, orphaned: false }]);
+  });
+
+  it.each([1, 2])(
+    'rechecks the epoch when the id changes during visibility check %i',
+    async (step) => {
+      const calls = installChromeMock({ quietClose: true });
+      const epoch = mintEpoch(11);
+      const get = chrome.tabs.get;
+      let checks = 0;
+      chrome.tabs.get = (tabId: number) => {
+        if (++checks === step) mintEpoch(tabId);
+        return get(tabId);
+      };
+      const res = await releaseTabs({ tabs: [{ tabId: 11, epoch }] });
+      expect(calls.closedQuietly).toEqual([]);
+      expect(res.data).toEqual({ released: 0, closed: 0 });
+      expect(calls.detached).toEqual([]);
+      expect(calls.updated).toEqual([]);
+      expect(agentTabInfo()[0].orphaned).toBe(false);
+    },
+  );
+
+  it('does not detach a new owner that appeared while the viewport was restored', async () => {
+    const calls = installChromeMock();
+    const epoch = mintEpoch(11);
+    await setSettings({ keepAgentTabsOnDisconnect: true });
+    const send = chrome.debugger.sendCommand;
+    let restored = false;
+    chrome.debugger.sendCommand = (async (target, method, params) => {
+      if (method.startsWith('Emulation.') && !restored) {
+        restored = true;
+        mintEpoch(11);
+      }
+      return send(target, method, params);
+    }) as typeof send;
+    const res = await releaseTabs({ tabs: [{ tabId: 11, epoch }] });
+    expect(restored).toBe(true);
+    expect(res.data).toEqual({ released: 0, closed: 0 });
+    expect(calls.detached).toEqual([]);
+    expect(calls.updated).toEqual([]);
   });
 
   it('falls back to handing the tab back when the close fails', async () => {

@@ -6,6 +6,71 @@ uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.29.0] — 2027-01-01
+
+**Update the daemon and the extension together.** The handshake changed (below),
+so this is wire protocol 2: an old one of either does not connect to a new one of
+the other, and says so in the popup and in `doctor`.
+
+### Security
+
+- `console_tail` checks the origin of the browser execution context that
+  logged each message or exception. A script URL can no longer give a page
+  or frame another site's origin. Entries without a known context are dropped.
+- Turning off **auto-handle JS dialogs** or pressing **Pause** stops automatic
+  answers and clears pending answers on all tabs, including idle tabs.
+- Sessions with the same or missing label now get separate windows. Opening
+  a tab at the limit can no longer close another live session's tab.
+- **A recorded handshake can no longer be replayed.** A local process listening
+  on the daemon's port while the daemon was down could keep the extension's
+  signed `hello` and present it to the daemon once it was back. Now the daemon
+  opens every connection with a fresh challenge the `hello` must answer, and the
+  extension obeys nothing until the daemon has answered a nonce of its own.
+- **A navigation in progress no longer slips a page past the allowlist.** Until
+  the next page arrives a tab still carries the address of the last one, and
+  Chrome holds what is asked of it and answers from the NEXT page. So a click on
+  a link to a site off the allowlist, followed by `read_text`, `evaluate`,
+  `fetch_in_page`, a wait or an `observe`, was checked against the old address
+  and ran on the new page. Tools now wait for the navigation to land (up to
+  10 s, then `page_navigating`), check that page, and check again after reading
+  (`page_changed` if it would not hold still). Results and the audit log name
+  the page that was actually read.
+- **Clicks and keys are held to the allowlist of the iframe they land in.** An
+  allowed page embedding another site (a payment form, an SSO widget) let
+  `mouse_click`, `hover`, `key_type` and `send_keys` act inside it. Such input
+  is now refused with `domain_not_allowed` unless the embedded site is allowed
+  too. So are frames with no checkable address (sandboxed ones, the PDF
+  viewer), also with `allowPassword`.
+- **A tab you open from an agent's tab stays yours.** Cmd/Ctrl+T or a Cmd-clicked
+  link there used to hand the new tab to the agent: listed, readable if its site
+  was allowed, and closed with the session. (A link you Cmd-click while the agent
+  acts on that very tab, or within 5 s after, still counts as opened by it.)
+- `doctor --kill-stale` and the clean-up at startup stop only processes that
+  really are a Sallyport daemon. Any orphaned process that merely mentioned the
+  name in its arguments (an editor, `tail` on its log) could be sent SIGTERM.
+
+### Fixed
+
+- A result that exceeds the broker's 16 MiB frame limit after JSON escaping
+  returns `result_too_large`. An argument the broker cannot encode, such as
+  half an emoji, returns `bad_args`. Both errors leave the session usable.
+- Two simultaneous first starts now use the same pairing secret.
+- `console_tail` no longer returns messages from before capture was turned on,
+  and no longer repeats old ones when Chrome restarts the extension's worker.
+- After such a restart the tab limit still closes the least recently used tab.
+- Two settings changed at the same moment are both kept.
+- `find` answers "not found, out of time" instead of failing when the call's time
+  runs out between two polls.
+- A call whose time ran out while the page was busy no longer acts afterwards,
+  when its caller has already been told that it failed.
+- `send_keys` says how many keys were sent when it stops part-way, and
+  `key_type`/`send_keys` name the frame they typed into in the audit log.
+- A `waitFor` with both a selector and a text could be satisfied by two pages,
+  one for each, across a navigation.
+- A pidfile or status file holding valid JSON of the wrong shape no longer makes
+  the daemon fail while removing it.
+- Development dependencies with published advisories updated.
+
 ## [0.28.0] — 2026-12-22
 
 ### Changed
@@ -3325,7 +3390,8 @@ client) and Chrome, end-to-end tested on a real page.
   state wasn't exactly `connected`; now visible in any "paired & not paused"
   state, with dynamic helper text.
 
-[Unreleased]: https://github.com/ginkida/sallyport/compare/v0.28.0...HEAD
+[Unreleased]: https://github.com/ginkida/sallyport/compare/v0.29.0...HEAD
+[0.29.0]: https://github.com/ginkida/sallyport/compare/v0.28.0...v0.29.0
 [0.28.0]: https://github.com/ginkida/sallyport/compare/v0.27.0...v0.28.0
 [0.27.0]: https://github.com/ginkida/sallyport/compare/v0.26.1...v0.27.0
 [0.26.1]: https://github.com/ginkida/sallyport/compare/v0.26.0...v0.26.1

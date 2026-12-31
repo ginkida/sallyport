@@ -11,6 +11,13 @@ Both sides:
   * reject if `ts` differs from local clock by more than MAX_CLOCK_SKEW_S,
   * reject if `nonce` is reused (within NONCE_CACHE_SIZE),
   * reject on mac mismatch (constant-time compare).
+
+The one frame without a MAC opens the extension leg: the daemon greets every
+connection with ``{v, type: "challenge", nonce}``. The extension's ``hello``
+body answers it (``challenge``) and adds its own ``clientNonce``; the
+``hello_ack`` echoes that one back. Neither side treats the connection as live
+before the frame answering its own nonce has verified, so a handshake captured
+on one connection proves nothing on another.
 """
 
 from __future__ import annotations
@@ -26,9 +33,10 @@ from collections import deque
 from dataclasses import dataclass
 from typing import Any
 
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
 MAX_CLOCK_SKEW_S = 30
 NONCE_CACHE_SIZE = 4096
+CHALLENGE_TYPE = "challenge"
 # ECMAScript's Number::toString switches from positional digits to exponent
 # notation at 1e21. Below that bound an integral double goes on the wire
 # (JSON.stringify) as bare digits, so the canonical form must be those same

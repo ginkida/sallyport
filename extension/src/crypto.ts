@@ -32,6 +32,11 @@ export function decodeSecret(b64: string): Uint8Array {
   }
 }
 
+/** A fresh random nonce, for our half of the handshake. */
+export function randomNonce(): string {
+  return b64encode(crypto.getRandomValues(new Uint8Array(16)));
+}
+
 async function importKey(secret: Uint8Array): Promise<CryptoKey> {
   return crypto.subtle.importKey(
     'raw',
@@ -177,12 +182,10 @@ export class Signer {
 
   private async signOnce(type: string, body: unknown, id?: string): Promise<SignedEnvelope> {
     if (!this.key) throw new Error('signer has no secret');
-    const nonceBytes = new Uint8Array(16);
-    crypto.getRandomValues(nonceBytes);
     const env: Omit<SignedEnvelope, 'mac'> = {
       v: PROTOCOL_VERSION,
       ts: Math.floor(Date.now() / 1000),
-      nonce: b64encode(nonceBytes),
+      nonce: randomNonce(),
       type,
       body,
     };

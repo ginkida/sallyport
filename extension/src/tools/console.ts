@@ -2,7 +2,7 @@
  * exceptions captured for a tab (console-capture.ts).
  *
  * Allowlist-gated like every page-touching tool, and additionally
- * ORIGIN-FILTERED at read time: only entries whose producing-script origin is
+ * ORIGIN-FILTERED at read time: only entries whose execution context origin is
  * in the allowlist are returned (fail-closed on an unknown origin) — so a tab
  * that navigated cross-origin while buffering can't leak a non-allowlisted
  * origin's console through this tool (#3). Capture is opt-in: when the popup

@@ -21,6 +21,7 @@ import { filterByAllowedOrigins, originFromStackUrl } from './console-capture.js
 import {
   armDialog,
   describeArmed,
+  dialogRevocations,
   getArmedDialog,
   parseDialogArgs,
   readDialogs,
@@ -29,7 +30,8 @@ import { ensureAllowed } from './gates.js';
 import { resolveTab } from './tabs.js';
 import type { Tool } from './types.js';
 
-export const handleDialog: Tool = async (args) => {
+export const handleDialog: Tool = async (args, ctx) => {
+  const version = ctx?.dialogVersion ?? dialogRevocations();
   const { action, promptText, limit } = parseDialogArgs(args);
   const tab = await resolveTab(args);
   // One allowlist fetch, reused for the current-page gate and the read-time
@@ -39,14 +41,14 @@ export const handleDialog: Tool = async (args) => {
   // attach() lazily issues Page.enable when the setting is on, so the first
   // call also starts handling going forward (no retroactive handling of a
   // dialog that is already open).
-  await attach(tab.id!);
+  await attach(tab.id!, version);
 
   const settings = await getSettings();
-  if (!settings.handleDialogs) {
+  if (!settings.handleDialogs || settings.paused) {
     return { tabId: tab.id, url: tab.url, data: { enabled: false, armed: null, recent: [] } };
   }
 
-  if (action !== undefined) {
+  if (action !== undefined && version === dialogRevocations()) {
     // Bind the arm to the origin it was just allowlist-checked against
     // (tab.url, above) — decideDialogResponse refuses to apply it to a
     // dialog from any other origin (invariant #3).

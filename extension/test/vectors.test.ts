@@ -15,7 +15,7 @@ import { readFileSync } from 'node:fs';
 import { createHmac } from 'node:crypto';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { canonicalJson } from '../src/protocol.js';
+import { canonicalJson, PROTOCOL_VERSION } from '../src/protocol.js';
 
 type Vector = {
   name: string;
@@ -34,6 +34,12 @@ describe('cross-language canonical-JSON vectors', () => {
     expect(VECTORS.length).toBeGreaterThanOrEqual(10);
     const names = VECTORS.map((v) => v.name);
     expect(new Set(names).size).toBe(names.length);
+  });
+
+  it('the envelopes in it speak the current protocol', () => {
+    const envelopes = VECTORS.filter((v) => v.name.startsWith('envelope_'));
+    expect(envelopes.length).toBeGreaterThan(0);
+    for (const { input } of envelopes) expect(input).toMatchObject({ v: PROTOCOL_VERSION });
   });
 
   it.each(VECTORS.map((v) => [v.name, v]))(

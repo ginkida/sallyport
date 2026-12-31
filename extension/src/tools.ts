@@ -8,18 +8,23 @@
 import { appendAudit, getSettings, redactAuditArgs, type AuditEntry } from './storage.js';
 import { BridgeError } from './tools/errors.js';
 import {
+  beginAction,
+  CLIENT_GROUP_ARG,
   CLIENT_LABEL_ARG,
   confirmEpoch,
   EXPECTED_EPOCH_ARG,
+  endAction,
   stripBrokerArgs,
   takeAdoptedTabs,
   touchTab,
 } from './tools/ownership.js';
+import { persistEpochs } from './tools/ownership-store.js';
 import { releaseTabs } from './tools/release.js';
 import { loadRefMarks, persistRefMarks } from './tools/ref-store.js';
 import { evaluate } from './tools/evaluate.js';
 import { consoleTail } from './tools/console.js';
 import { handleDialog } from './tools/dialog.js';
+import { dialogRevocations } from './tools/dialog-capture.js';
 import { click, fill, readText } from './tools/dom.js';
 import { fetchInPage } from './tools/fetch.js';
 import { find } from './tools/find.js';
@@ -78,6 +83,22 @@ const tools: Record<string, Tool> = {
 
 export const TOOL_NAMES = Object.keys(tools);
 
+/** Calls that only look, so a tab that opens meanwhile is not their doing
+ * (`adoptOpenedTab`). A tool missing here counts as one that acts. */
+const READ_ONLY = new Set([
+  'list_tabs',
+  'snapshot',
+  'read_text',
+  'get_state',
+  'console_tail',
+  'network_tail',
+  'screenshot',
+  'print_to_pdf',
+  'wait_for',
+  'settle',
+  'find',
+]);
+
 /** Tools the DAEMON calls on its own initiative, never an agent. Kept out of
  * `tools` (and therefore out of `TOOL_NAMES` and the MCP catalogue) so the
  * advertised surface stays exactly what an agent may ask for. */
@@ -87,6 +108,7 @@ const internalTools: Record<string, Tool> = {
 
 export async function runTool(name: string, args: Record<string, unknown>): Promise<unknown> {
   const startedAt = Date.now();
+  const dialogVersion = name === 'handle_dialog' ? dialogRevocations() : undefined;
   const settings = await getSettings();
   if (settings.paused) {
     throw new BridgeError('paused', 'Sallyport is paused — resume from the popup');
@@ -103,6 +125,8 @@ export async function runTool(name: string, args: Record<string, unknown>): Prom
   const expectedEpoch = args[EXPECTED_EPOCH_ARG];
   const rawLabel = args[CLIENT_LABEL_ARG];
   const client = typeof rawLabel === 'string' && rawLabel ? rawLabel : undefined;
+  const rawGroup = args[CLIENT_GROUP_ARG];
+  const group = typeof rawGroup === 'string' && rawGroup ? rawGroup : undefined;
   const callArgs = stripBrokerArgs(args);
 
   const audit: AuditEntry = {
@@ -116,18 +140,25 @@ export async function runTool(name: string, args: Record<string, unknown>): Prom
   // serialisation that used to make it roughly chronological per session
   // removes even that weak proxy.
   if (client !== undefined) audit.client = client;
-  if (typeof callArgs.tabId === 'number') {
-    audit.tabId = callArgs.tabId;
-    // Keep the reaper's LRU honest: a call that names a tab counts as using it
-    // even if the call goes on to fail, and a tool that only READS (snapshot,
-    // read_text) is as much "in use" as one that acts. No-op off broker mode,
-    // where nothing is owned.
-    touchTab(callArgs.tabId);
-  }
+  const actsOn =
+    typeof callArgs.tabId === 'number' && !READ_ONLY.has(name) ? callArgs.tabId : undefined;
+  if (typeof callArgs.tabId === 'number') audit.tabId = callArgs.tabId;
+  let used: number | undefined;
+  let orderChanged = false;
+  if (actsOn !== undefined) beginAction(actsOn);
 
   try {
     if (expectedEpoch !== undefined && typeof callArgs.tabId === 'number') {
       confirmEpoch(callArgs.tabId, expectedEpoch);
+    }
+    if (typeof callArgs.tabId === 'number') {
+      // Keep the reaper's LRU honest: a call that names a tab counts as using it
+      // even if the call goes on to fail, and a tool that only READS (snapshot,
+      // read_text) is as much "in use" as one that acts. No-op off broker mode,
+      // where nothing is owned. Only after the epoch check: a refused call used
+      // nothing. Again in the `finally`.
+      used = callArgs.tabId;
+      orderChanged = touchTab(used);
     }
     // `@eN` counters resume from the marks a previous worker persisted, so a
     // worker restart cannot re-issue an id an agent still holds (#7). Memoised
@@ -135,15 +166,15 @@ export async function runTool(name: string, args: Record<string, unknown>): Prom
     await loadRefMarks();
     const result = await onTab(
       typeof callArgs.tabId === 'number' ? callArgs.tabId : undefined,
-      () => tool(callArgs, { client, startedAt }),
+      () => tool(callArgs, { client, group, startedAt, dialogVersion }),
     );
     audit.ok = true;
     if (result.tabId !== undefined) {
       audit.tabId = result.tabId;
       // A create-own navigate has no tabId in its args — this is the only place
       // the new tab's id is known, and a just-created tab must not read as the
-      // least-recently-used one.
-      touchTab(result.tabId);
+      // least-recently-used one. The `finally` touches it.
+      used = result.tabId;
     }
     // Did the page open a tab while this call ran? Reported CENTRALLY rather
     // than per tool: a click is the usual cause, but a keypress, a select or a
@@ -155,7 +186,8 @@ export async function runTool(name: string, args: Record<string, unknown>): Prom
     if (openedTabs.length && result.data && typeof result.data === 'object') {
       (result.data as Record<string, unknown>).openedTabs = openedTabs;
     }
-    if (result.url !== undefined) audit.url = result.url;
+    const auditUrl = result.frameUrl ?? result.url;
+    if (auditUrl !== undefined) audit.url = auditUrl;
     // Every id in this result must be covered by a persisted mark before it
     // leaves the extension (see `ref-store.ts`). One small write when a call
     // minted ids past the last mark; a no-op otherwise.
@@ -177,7 +209,9 @@ export async function runTool(name: string, args: Record<string, unknown>): Prom
     // `no_editable_focus` (the focused node holds no text), `focus_moved` (the
     // insert was aimed elsewhere and stopped), `wrong_element` (fill on a frame
     // that is not an editor): each fires precisely where the text could have
-    // been heading for a field nobody vetted. Only typing tools have a value to
+    // been heading for a field nobody vetted. So do `domain_not_allowed` (focus
+    // is in a frame off the allowlist, or the page left it mid-call) and
+    // `page_navigating` (the page never said what has focus). Only typing tools have a value to
     // redact, so the extra codes change nothing for the others.
     if (
       e instanceof BridgeError &&
@@ -186,7 +220,9 @@ export async function runTool(name: string, args: Record<string, unknown>): Prom
         e.code === 'not_focusable' ||
         e.code === 'no_editable_focus' ||
         e.code === 'focus_moved' ||
-        e.code === 'wrong_element')
+        e.code === 'wrong_element' ||
+        e.code === 'domain_not_allowed' ||
+        e.code === 'page_navigating')
     ) {
       audit.args = redactAuditArgs(name, callArgs, { force: true });
     }
@@ -196,5 +232,9 @@ export async function runTool(name: string, args: Record<string, unknown>): Prom
     await persistRefMarks();
     await appendAudit(audit);
     throw e;
+  } finally {
+    if (actsOn !== undefined) endAction(actsOn);
+    if (used !== undefined && touchTab(used)) orderChanged = true;
+    if (orderChanged) await persistEpochs();
   }
 }

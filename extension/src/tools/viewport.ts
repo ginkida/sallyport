@@ -55,7 +55,7 @@
 
 import { attach, CALL_GROUP, cdp, recordEmulatedDsf, releaseViewport } from './cdp.js';
 import { BridgeError } from './errors.js';
-import { ensureAllowed } from './gates.js';
+import { awaitSettledTab, ensureAllowed, ensureDocumentAllowed } from './gates.js';
 import { resetRefsForTab } from './refs.js';
 import { resolveTab } from './tabs.js';
 import type { Tool } from './types.js';
@@ -605,12 +605,14 @@ async function applyEmulation(tabId: number, spec: SetViewportSpec): Promise<voi
   }
 }
 
-export const setViewport: Tool = async (args) => {
+export const setViewport: Tool = async (args, ctx) => {
   const spec = parseViewportSpec(args);
   const tab = await resolveTab(args);
   await ensureAllowed(tab.url);
+  await awaitSettledTab(tab, ctx?.startedAt);
   await attach(tab.id!);
   const tabId = tab.id!;
+  const url = await ensureDocumentAllowed(tabId, ctx?.startedAt);
 
   if (spec.mode === 'read') {
     const page = await readViewport(tabId);
@@ -621,14 +623,14 @@ export const setViewport: Tool = async (args) => {
           '(mid-navigation, or an error page). Retry after the load settles.',
       );
     }
-    return { tabId, url: tab.url, data: { ok: true, mode: 'read', page } };
+    return { tabId, url, data: { ok: true, mode: 'read', page } };
   }
 
   if (spec.mode === 'reset') {
     await releaseViewport(tabId);
     resetRefsForTab(tabId);
     const page = await readViewport(tabId);
-    return { tabId, url: tab.url, data: { ok: true, mode: 'reset', page } };
+    return { tabId, url, data: { ok: true, mode: 'reset', page } };
   }
 
   await applyEmulation(tabId, spec);
@@ -651,7 +653,7 @@ export const setViewport: Tool = async (args) => {
 
   return {
     tabId,
-    url: tab.url,
+    url,
     data: { ok: true, mode: 'set', requested, page, ...(note ? { note } : {}) },
   };
 };
