@@ -380,9 +380,7 @@ async def _serve_authenticated(
         # debugger, drop the focus emulation) — otherwise Chrome's "started
         # debugging this browser" bar and the focus emulation that keeps the
         # page rendering as if visible outlive every session that ever ran.
-        released = bridge.release_client(identity.id)
-        if released:
-            await bridge.release_tabs_in_browser(released, keep=identity.keep_tabs)
+        await bridge.disconnect_client(identity.id, keep=identity.keep_tabs)
         await _close_quietly(writer)
 
 

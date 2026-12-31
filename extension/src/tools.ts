@@ -132,7 +132,11 @@ export async function runTool(name: string, args: Record<string, unknown>): Prom
   const audit: AuditEntry = {
     ts: Date.now(),
     tool: name,
-    args: redactAuditArgs(name, callArgs),
+    // The private release key travels as `group`, not `clientGroup`.
+    args:
+      name === '_release_tabs'
+        ? { tabs: callArgs.tabs, keep: callArgs.keep }
+        : redactAuditArgs(name, callArgs),
     ok: false,
   };
   // Which session did this. With several agents driving one browser the audit
@@ -181,8 +185,10 @@ export async function runTool(name: string, args: Record<string, unknown>): Prom
     // script the page runs on any interaction can do it too, and a list of
     // "tools that might trigger a popup" would be wrong the day it was written.
     // Read AFTER the tool returns, so an embedded waitFor has already given the
-    // page its time to open one.
-    const openedTabs = typeof result.tabId === 'number' ? takeAdoptedTabs(result.tabId) : [];
+    // page its time to open one. closeTab collects its own queue across
+    // onRemoved, before this id could name a different opener.
+    const openedTabs =
+      name !== 'close_tab' && typeof result.tabId === 'number' ? takeAdoptedTabs(result.tabId) : [];
     if (openedTabs.length && result.data && typeof result.data === 'object') {
       (result.data as Record<string, unknown>).openedTabs = openedTabs;
     }

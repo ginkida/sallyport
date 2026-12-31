@@ -30,6 +30,8 @@ import {
   beginAction,
   endAction,
   mintEpoch,
+  pendingAdoptions,
+  takeAdoptedTabs,
 } from './ownership.js';
 import { persistEpochs, reapAgentTabs } from './ownership-store.js';
 import {
@@ -496,8 +498,14 @@ export const closeTab: Tool = async (args) => {
   // agent window to show one (focus theft) and the close waits on a human.
   // Not a tab the human engaged with, nor any non-agent tab — there the
   // prompt may be guarding something a person typed (quiet-leave.ts).
+  const pending = ownAgentTab ? pendingAdoptions(tabId) : undefined;
   await closeAgentTab(tabId);
-  return { tabId, url: tab.url, data: { closed: tabId } };
+  const openedTabs = takeAdoptedTabs(tabId, pending);
+  return {
+    tabId,
+    url: tab.url,
+    data: { closed: tabId, ...(openedTabs.length ? { openedTabs } : {}) },
+  };
 };
 
 export const reload: Tool = async (args, ctx) => {

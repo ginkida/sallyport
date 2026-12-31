@@ -218,25 +218,35 @@ export function adoptOpenedTab(
 ): boolean {
   if (typeof openerTabId !== 'number') return false;
   const opener = epochByTab.get(openerTabId);
-  if (!opener) return false; // opener is the human's tab, or standalone
+  if (!opener || opener.orphaned) return false; // includes an opener already handed back
   if (epochByTab.has(tabId)) return false; // already ours (we created it)
   if (url !== '' && !/^(https?|about|blob|data|file):/i.test(url)) return false;
   const acted = lastAction.get(openerTabId) ?? -Infinity;
   if (!actionsUnderWay.has(openerTabId) && now - acted > OPENED_BY_CALL_MS) return false;
   const epoch = mintEpoch(tabId, opener.session, opener.group);
-  const pending = adoptedByOpener.get(openerTabId) ?? [];
+  const pending = pendingAdoptions(openerTabId);
   if (pending.length < MAX_PENDING_ADOPTIONS) pending.push({ tabId, epoch });
-  adoptedByOpener.set(openerTabId, pending);
   return true;
+}
+
+/** Hold the queue itself across a close. onRemoved drops the map entry before
+ * Chrome answers, but adoptions right up to that event belong in the reply.
+ * A failed close leaves the queue in place for the next call. */
+export function pendingAdoptions(openerTabId: number): Array<{ tabId: number; epoch: string }> {
+  const pending = adoptedByOpener.get(openerTabId) ?? [];
+  if (!adoptedByOpener.has(openerTabId)) adoptedByOpener.set(openerTabId, pending);
+  return pending;
 }
 
 /** Take (and forget) the tabs adopted for this opener since the last read. The
  * caller reports them in its tool result so the DAEMON can record ownership —
  * until it does, the tab is ours extension-side but nameless to any client. */
-export function takeAdoptedTabs(openerTabId: number): Array<{ tabId: number; epoch: string }> {
-  const pending = adoptedByOpener.get(openerTabId);
-  if (!pending?.length) return [];
-  adoptedByOpener.delete(openerTabId);
+export function takeAdoptedTabs(
+  openerTabId: number,
+  pending = adoptedByOpener.get(openerTabId),
+): Array<{ tabId: number; epoch: string }> {
+  if (!pending) return [];
+  if (adoptedByOpener.get(openerTabId) === pending) adoptedByOpener.delete(openerTabId);
   return pending;
 }
 

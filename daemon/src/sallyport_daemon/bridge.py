@@ -185,6 +185,11 @@ class Bridge:
         # A separate random key for the extension's tab reaper. One per
         # connection, even when labels coincide. The client id stays here.
         self._tab_groups: dict[str, str] = defaultdict(lambda: _secrets.token_hex(16))
+        # One release per disconnected session. Keep it here until acknowledged,
+        # including while a retry is on the wire. Cancelling a retry loses nothing.
+        self._pending_releases: dict[object, dict[str, Any]] = {}
+        self._retry_keys: deque[object] = deque()
+        self._release_retry: asyncio.Task[None] | None = None
 
     @property
     def connected(self) -> bool:
@@ -213,6 +218,7 @@ class Bridge:
     # broker's MAX_PENDING_HANDSHAKES (invariant #8: an unauthenticated peer can't
     # deny service to the real extension).
     MAX_PENDING_HANDSHAKES = 32
+    MAX_PENDING_RELEASES = 256
 
     async def serve_forever(
         self, *, shutdown: asyncio.Event | None = None, ready: asyncio.Event | None = None
@@ -376,6 +382,7 @@ class Bridge:
             ack_body = {**self._hello_ack_body(), "clientNonce": peer_nonce}
             ack = self._signer.sign(Envelope(type="hello_ack", body=ack_body))
             await self._send_raw(ws, ack)
+            self._start_release_retry()
             await self._read_loop(ws)
         except websockets.ConnectionClosed:
             log.info("ws: client closed")
@@ -384,6 +391,11 @@ class Bridge:
         finally:
             async with self._client_lock:
                 if self._client is ws:
+                    self._retry_keys.clear()
+                    if self._release_retry is not None:
+                        self._release_retry.cancel()
+                        await asyncio.gather(self._release_retry, return_exceptions=True)
+                        self._release_retry = None
                     self._client = None
                     self._client_attached_at = None
                     self._write_status()
@@ -417,6 +429,7 @@ class Bridge:
                 # re-acks a (harmless) mid-session hello.
                 ack = self._signer.sign(Envelope(type="hello_ack", body=self._hello_ack_body()))
                 await self._send_raw(ws, ack)
+                self._start_release_retry()
             elif env.type == "ping":
                 # The extension pings on a fixed cadence to keep its MV3
                 # service worker (and this socket) alive between tool calls.
@@ -614,16 +627,16 @@ class Bridge:
                     # (client_id=None). May raise tab_required/tab_not_owned, and
                     # injects the expected epoch for the extension to confirm.
                     args = ensure_owns(self._ownership, client_id, name, args)
-                    if client_id is not None and name in CREATE_CAPABLE:
-                        # Overwrite any caller value, including on a newTab
-                        # navigate that also names an existing tab.
-                        args = {**args, CLIENT_GROUP_ARG: self._tab_groups[client_id]}
                     if client_label:
                         # Cosmetic session name for the extension's audit log.
                         args = {**args, CLIENT_LABEL_ARG: client_label}
                     # Hold a browser permit only across the WS round-trip, not
                     # across the ownership bookkeeping or the post-processor
                     # (which writes files and needs no browser).
+                    if not self._permits.free and self._release_retry is not None:
+                        # A retry may borrow even the last slot, but must give
+                        # it back on demand (including with a pool of one).
+                        self._release_retry.cancel()
                     try:
                         await self._permits.acquire(timeout=self._queue_timeout)
                     except asyncio.TimeoutError as exc:
@@ -648,7 +661,7 @@ class Bridge:
                     # would be owned browser-side and nameless to every client.
                     record_opened_tabs(self._ownership, client_id, result, opened_at=now)
                     result = strip_opened_tab_epochs(result)
-                    if name in CREATE_CAPABLE and isinstance(result, dict) and "epoch" in result:
+                    if name in CREATE_CAPABLE and isinstance(result, dict):
                         # `epoch` is internal ownership-registry bookkeeping
                         # (invariant #13, confirmed extension-side in
                         # tools.ts:runTool) — record_result just consumed it
@@ -658,7 +671,10 @@ class Bridge:
                         # CREATE_CAPABLE set record_result reads from, so an
                         # unrelated future tool that happens to return a field
                         # literally named "epoch" isn't silently stripped too.
-                        result = {k: v for k, v in result.items() if k != "epoch"}
+                        internal = {"epoch"}
+                        if client_id is not None:
+                            internal.update((CLIENT_GROUP_ARG, "group"))
+                        result = {k: v for k, v in result.items() if k not in internal}
                     record_close(self._ownership, client_id, name, args)
                     # Tell an agent that just opened its Nth tab how many it holds.
                     result = note_open_tabs(self._ownership, client_id, result, created=created)
@@ -727,8 +743,16 @@ class Bridge:
         self._last_error.pop(client_id, None)
         return released
 
+    async def disconnect_client(self, client_id: str, *, keep: bool = False) -> None:
+        # Read before release_client pops it. Indexing the defaultdict here
+        # would mint a key even for a client that only asked for status.
+        group = self._tab_groups.get(client_id)
+        tabs = self.release_client(client_id)
+        if tabs or group:
+            await self.release_tabs_in_browser(tabs, group=group, keep=keep)
+
     async def release_tabs_in_browser(
-        self, tabs: dict[int, str | None], *, keep: bool = False
+        self, tabs: dict[int, str | None], *, group: str | None = None, keep: bool = False
     ) -> None:
         """Ask the extension to stop DRIVING a disconnected client's tabs.
 
@@ -749,33 +773,63 @@ class Bridge:
         It takes a browser permit like any other call so it cannot jump a
         saturated queue, but no lane — the client it belongs to is gone.
 
-        Every failure is swallowed — the extension may already be gone (a paused
-        bridge has no WS client at all), and a disconnect path must never raise
-        into the accept loop — but a DROPPED release is logged at warning, not
-        debug: it means those tabs keep their debugger session, and the popup's
-        sweep is then the only way to tidy them."""
-        if not tabs:
+        Even when the last known tab closed, its page may have opened another
+        one after the last reply. Only the extension can enumerate that group."""
+        if not tabs and not group:
             return
         payload = [
             {"tabId": tab_id, **({"epoch": epoch} if epoch is not None else {})}
             for tab_id, epoch in sorted(tabs.items())
         ]
+        args: dict[str, Any] = {"tabs": payload}
+        if group:
+            args["group"] = group
+        if keep:
+            args["keep"] = True
+        connection = self._client
+        try:
+            if await self._send_release(args):
+                return
+        except asyncio.CancelledError:
+            pass  # disconnect housekeeping must not raise into the accept loop
+        if len(self._pending_releases) >= self.MAX_PENDING_RELEASES:
+            self._pending_releases.pop(next(iter(self._pending_releases)))
+            log.warning("ws: tab release queue overflow, dropping oldest release")
+        self._pending_releases[group or object()] = args
+        # A quick reconnect may already have acked before the failed send
+        # resumed. Do not wait for yet another reconnect in that case.
+        if self.connected and self._client is not connection:
+            self._start_release_retry()
+
+    async def _send_release(self, args: dict[str, Any]) -> bool:
         try:
             await self._permits.acquire(timeout=self._queue_timeout)
-        except (asyncio.TimeoutError, asyncio.CancelledError):
-            log.warning("ws: no free browser slot to release tabs %s", sorted(tabs))
+            try:
+                await self._call_tool_locked(RELEASE_TABS_TOOL, args)
+            finally:
+                self._permits.release()
+        except Exception as exc:  # noqa: BLE001 - includes paused and lost replies
+            # Never log the payload or exception text: either could name the group.
+            log.warning("ws: tab release deferred (%s)", type(exc).__name__)
+            return False
+        return True
+
+    def _start_release_retry(self) -> None:
+        if not self._pending_releases:
             return
-        try:
-            # `keep` (a client that asked for it, see broker.ClientIdentity)
-            # only ever makes the extension hand a tab back instead of closing it.
-            release_args: dict[str, Any] = {"tabs": payload}
-            if keep:
-                release_args["keep"] = True
-            await self._call_tool_locked(RELEASE_TABS_TOOL, release_args)
-        except Exception:  # noqa: BLE001 - best-effort housekeeping
-            log.warning("ws: releasing tabs %s failed", sorted(tabs), exc_info=True)
-        finally:
-            self._permits.release()
+        # A re-ack refreshes the work list even if the previous pass is
+        # still running. Only one task ever sends, off the read loop.
+        self._retry_keys = deque(self._pending_releases)
+        if self._release_retry is None or self._release_retry.done():
+            self._release_retry = asyncio.create_task(self._retry_releases())
+
+    async def _retry_releases(self) -> None:
+        # A success or overflow can remove an entry after the ack.
+        while self._retry_keys:
+            key = self._retry_keys.popleft()
+            args = self._pending_releases.get(key)
+            if args is not None and await self._send_release(args):
+                self._pending_releases.pop(key, None)
 
     def _record_call(
         self,
@@ -820,11 +874,17 @@ class Bridge:
     async def _call_tool_locked(
         self, name: str, args: dict[str, Any], client_id: str | None = None
     ) -> Any:
+        from .ownership import CLIENT_GROUP_ARG, CREATE_CAPABLE
+
         if self._client is None:
             raise ExtensionNotConnected(
                 "extension is not connected — open Chrome and check the Sallyport popup",
                 code="not_connected",
             )
+        if client_id is not None and name in CREATE_CAPABLE:
+            # Only mint after admission and connection checks. Overwrite any
+            # caller value even on a newTab navigate naming an existing tab.
+            args = {**args, CLIENT_GROUP_ARG: self._tab_groups[client_id]}
         req_id = _secrets.token_hex(8)
         try:
             env = self._signer.sign(
@@ -883,6 +943,11 @@ class Bridge:
             raise ToolError("extension returned a non-object tool_result body", code="bad_args")
         if result.get("ok") is True:
             return result.get("data")
+        # An extension error may quote its arguments, including in structured
+        # detail. Keep such a diagnostic out of MCP, status and the call log.
+        group = self._tab_groups.get(client_id) if client_id is not None else None
+        if group and group in json.dumps(result):
+            raise ToolError("extension returned a private session identifier", code="error")
         raise ToolError(
             result.get("error", "unknown error"),
             code=result.get("code"),

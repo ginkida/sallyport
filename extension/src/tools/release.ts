@@ -5,7 +5,7 @@
  * by name for every MCP client in `bridge.INTERNAL_TOOLS` — the catalogue alone
  * is not a gate, since the SDK forwards unlisted names through. The broker calls
  * it when an MCP client disconnects, passing the tabs that client owned together
- * with the ownership epoch it recorded for each.
+ * with the ownership epoch it recorded for each and the connection's group.
  *
  * BY DEFAULT the tabs are CLOSED — an agent cleans up after itself. Nobody can
  * name a disconnected session's tabs again (they are owner-scoped), so left
@@ -64,7 +64,7 @@ export function parseReleaseEntries(raw: unknown): ReleaseEntry[] {
 
 /** May we DESTROY this tab?
  *
- * Only when the epoch the daemon recorded matches the one we minted. `getEpoch`
+ * Only when the epoch supplied or snapshotted matches the one we minted. `getEpoch`
  * alone answers "is this SOME agent tab", not "is this THE tab that session
  * created" — and those differ exactly where it matters: Chrome recycles tab ids,
  * the daemon's registry can outlive a browser restart, and our epoch map cannot
@@ -177,9 +177,20 @@ async function releaseEntries(
 }
 
 export const releaseTabs: Tool = async (args) => {
+  let entries = parseReleaseEntries(args.tabs);
+  if (typeof args.group === 'string' && args.group) {
+    // A popup may open after the last reply, or its report may die with the
+    // worker. Snapshot the union NOW, before even the settings read. Each tab
+    // enters once and releaseOne still checks its epoch across every await.
+    // A lost reply must never turn a previous hand-back into a close.
+    const named = new Map(entries.map((e) => [e.tabId, e.epoch]));
+    entries = agentTabInfo()
+      .filter((t) => !t.orphaned && (t.group === args.group || named.get(t.tabId) === t.epoch))
+      .map(({ tabId, epoch }) => ({ tabId, epoch }));
+  }
   // `keep`: the disconnecting client asked for its tabs to be left open (the
   // one-shot `exec` client). It can only make this release MORE conservative.
-  return { data: await releaseEntries(parseReleaseEntries(args.tabs), args.keep === true) };
+  return { data: await releaseEntries(entries, args.keep === true) };
 };
 
 const BOOT_KEY = 'sallyport_daemon_boot';

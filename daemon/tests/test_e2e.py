@@ -309,6 +309,236 @@ async def test_navigation_group_is_per_connection(
         await ext.close()
 
 
+@pytest.mark.parametrize("opener", ["open", "closed", "reported-popup"])
+async def test_broker_disconnect_while_extension_offline(opener: str) -> None:
+    """An actual MCP EOF between two signed hellos to the same broker. Even
+    an empty registry can have an unreported popup in the browser."""
+    from mcp.client.session import ClientSession
+
+    from sallyport_daemon.broker import mcp_socket_streams, serve_connection
+    from sallyport_daemon.framing import read_frame, write_frame
+
+    h = BridgeHarness(broker_mode=True)
+    await h.start()
+    ext = await FakeExtension.connect(h.url)
+    left, right = socket.socketpair()
+    sr, sw = await asyncio.open_connection(sock=left)
+    cr, cw = await asyncio.open_connection(sock=right)
+    server = asyncio.create_task(serve_connection(sr, sw, h.bridge, Signer(SECRET)))
+    try:
+        boot = (await ext.handshake()).body["boot"]
+        signer = Signer(SECRET)
+        hello = signer.sign(Envelope(type="hello", body={"keepTabs": True}))
+        await write_frame(cw, json.dumps(hello).encode())
+        assert await read_frame(cr) is not None
+        async with mcp_socket_streams(cr, cw, signer) as (reader, writer):
+            async with ClientSession(reader, writer) as session:
+                await session.initialize()
+                task = asyncio.create_task(session.call_tool("navigate", {"url": "https://x"}))
+                nav = await asyncio.wait_for(ext.recv(), 2)
+                group = nav.body["args"]["clientGroup"]
+                tab = {"tabId": 11, "epoch": "e11"}
+                await ext.send("tool_result", {"ok": True, "data": tab}, id=nav.id)
+                result = await task
+                assert not result.isError
+                assert group not in result.model_dump_json()
+                expected = [tab]
+                if opener != "open":
+                    task = asyncio.create_task(session.call_tool("close_tab", {"tabId": 11}))
+                    close = await asyncio.wait_for(ext.recv(), 2)
+                    expected = [{"tabId": 12, "epoch": "e12"}] if opener == "reported-popup" else []
+                    data = {"closed": 11, "openedTabs": expected}
+                    await ext.send("tool_result", {"ok": True, "data": data}, id=close.id)
+                    closed = await task
+                    assert not closed.isError
+                    assert "e12" not in closed.model_dump_json()
+                await ext.close()
+                assert group not in (await session.call_tool("status", {})).model_dump_json()
+            await writer.aclose()
+            cw.close()
+        await asyncio.wait_for(server, 2)
+
+        ext = await FakeExtension.connect(h.url)
+        assert (await ext.handshake()).body["boot"] == boot
+        release = await asyncio.wait_for(ext.recv(), 1)
+        assert release.body == {
+            "name": "_release_tabs",
+            "args": {"tabs": expected, "group": group, "keep": True},
+        }
+        await ext.send("tool_result", {"ok": True}, id=release.id)
+    finally:
+        cw.close()
+        sw.close()
+        await ext.close()
+        await h.stop()
+        await asyncio.gather(server, return_exceptions=True)
+
+
+async def test_navigation_group_echo_never_reaches_mcp_or_logs(
+    harness: BridgeHarness, caplog: pytest.LogCaptureFixture
+) -> None:
+    from sallyport_daemon.mcp_server import ToolExecutionError, _dispatch_call
+
+    ext = await FakeExtension.connect(harness.url)
+    try:
+        await ext.handshake()
+        nav = asyncio.create_task(_dispatch_call(harness.bridge, "navigate", {}, "A"))
+        req = await asyncio.wait_for(ext.recv(), 1)
+        group = req.body["args"]["clientGroup"]
+        data = {"tabId": 11, "epoch": "e", "clientGroup": group, "group": group}
+        await ext.send("tool_result", {"ok": True, "data": data}, id=req.id)
+        assert group not in (await nav)[0].model_dump_json()
+
+        nav = asyncio.create_task(_dispatch_call(harness.bridge, "navigate", {}, "A"))
+        req = await asyncio.wait_for(ext.recv(), 1)
+        error = {"ok": False, "code": "error", "error": f"bad {group}", "detail": req.body}
+        await ext.send("tool_result", error, id=req.id)
+        with pytest.raises(ToolExecutionError) as raised:
+            await nav
+        assert group not in str(raised.value)
+        assert group not in json.dumps(await harness.bridge.call_tool("status", {}, "A"))
+        assert group not in caplog.text
+    finally:
+        await ext.close()
+
+
+async def test_release_retry_survives_drop_and_pause_without_blocking_live_calls(
+    harness: BridgeHarness,
+) -> None:
+    bridge = harness.bridge
+    ext = await FakeExtension.connect(harness.url)
+    try:
+        await ext.handshake()
+        task = asyncio.create_task(bridge.release_tabs_in_browser({7: "e7"}))
+        original = await asyncio.wait_for(ext.recv(), 1)
+        await ext.close()  # lost reply
+        await task
+        ext = await FakeExtension.connect(harness.url)
+        await ext.handshake()
+        retry = await asyncio.wait_for(ext.recv(), 1)
+        assert retry.body == original.body
+        await ext.send("tool_result", {"ok": False, "code": "paused"}, id=retry.id)
+        await ext.close()
+        ext = await FakeExtension.connect(harness.url)
+        await ext.handshake()
+        retry = await asyncio.wait_for(ext.recv(), 1)
+        assert retry.body == original.body
+        # Another session's release fails while the first retry is in flight.
+        later = asyncio.create_task(bridge.release_tabs_in_browser({8: "e8"}))
+        other = await asyncio.wait_for(ext.recv(), 1)
+        await ext.send("tool_result", {"ok": False, "code": "paused"}, id=other.id)
+        await later
+        # A re-ack during replay must not start another copy. The read loop
+        # and a live caller both make progress before we answer the retry.
+        await ext.send("hello", {})
+        assert (await asyncio.wait_for(ext.recv(), 1)).type == "hello_ack"
+        live = asyncio.create_task(bridge.call_tool("list_tabs", {}, "live"))
+        req = await asyncio.wait_for(ext.recv(), 1)
+        assert req.body["name"] == "list_tabs"
+        await ext.send("tool_result", {"ok": True, "data": {"tabs": []}}, id=req.id)
+        assert await asyncio.wait_for(live, 1) == {"tabs": []}
+        await ext.send("tool_result", {"ok": True}, id=retry.id)
+        queued = await asyncio.wait_for(ext.recv(), 1)
+        assert queued.body == other.body
+        await ext.send("tool_result", {"ok": True}, id=queued.id)
+        await ext.send("hello", {})
+        assert (await asyncio.wait_for(ext.recv(), 1)).type == "hello_ack"
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(ext.recv(), 0.1)
+    finally:
+        await ext.close()
+
+
+async def test_release_yields_the_last_permit_and_survives_shutdown(
+    harness: BridgeHarness,
+) -> None:
+    bridge = harness.bridge
+    pool = bridge._permits
+    for _ in range(pool.size):
+        await pool.acquire()
+    bridge._queue_timeout = 0.05
+    await bridge.release_tabs_in_browser({7: "e7"})  # no permit
+    pool.release()
+    ext = await FakeExtension.connect(harness.url)
+    try:
+        await ext.handshake()
+        retry = await asyncio.wait_for(ext.recv(), 1)
+        assert retry.body["name"] == "_release_tabs"
+        assert pool.free == 0
+        live = asyncio.create_task(bridge.call_tool("list_tabs", {}, "live"))
+        req = await asyncio.wait_for(ext.recv(), 1)
+        assert req.body["name"] == "list_tabs"
+        await ext.send("tool_result", {"ok": True, "data": {"tabs": []}}, id=req.id)
+        assert await asyncio.wait_for(live, 1) == {"tabs": []}
+        assert pool.free == 1
+        await ext.send("hello", {})
+        assert (await asyncio.wait_for(ext.recv(), 1)).type == "hello_ack"
+        assert (await asyncio.wait_for(ext.recv(), 1)).body == retry.body
+        await asyncio.wait_for(harness.stop(), 1)
+        assert pool.free == 1
+        assert not bridge._pending
+    finally:
+        await ext.close()
+
+
+async def test_timed_out_release_keeps_its_group_private(
+    harness: BridgeHarness, caplog: pytest.LogCaptureFixture
+) -> None:
+    bridge = harness.bridge
+    with pytest.raises(ExtensionNotConnected):
+        await bridge.call_tool("navigate", {"url": "https://x"}, "offline")
+    await bridge.disconnect_client("offline")  # never reached the browser
+    await bridge.disconnect_client("never-created")
+    ext = await FakeExtension.connect(harness.url)
+    try:
+        await ext.handshake()
+        await ext.send("ping", {})
+        assert (await asyncio.wait_for(ext.recv(), 1)).type == "pong"
+        nav = asyncio.create_task(bridge.call_tool("navigate", {"url": "https://x"}, "A"))
+        req = await asyncio.wait_for(ext.recv(), 1)
+        group = req.body["args"]["clientGroup"]
+        await ext.send("tool_result", {"ok": True, "data": {"tabId": 7, "epoch": "e7"}}, id=req.id)
+        assert await nav == {"tabId": 7}
+
+        bridge._request_timeout = 0.05
+        release = asyncio.create_task(bridge.disconnect_client("A"))
+        request = await asyncio.wait_for(ext.recv(), 1)
+        await asyncio.wait_for(release, 1)  # no reply
+        await ext.send("hello", {})
+        assert (await asyncio.wait_for(ext.recv(), 1)).type == "hello_ack"
+        retry = await asyncio.wait_for(ext.recv(), 1)
+        assert retry.body == request.body
+        assert retry.body["args"]["group"] == group
+        await ext.send("tool_result", {"ok": False, "code": "paused", "error": group}, id=retry.id)
+        await ext.send("ping", {})
+        assert (await asyncio.wait_for(ext.recv(), 1)).type == "pong"
+        assert group not in caplog.text
+        assert group not in json.dumps(await bridge.call_tool("status", {}, "A"))
+    finally:
+        await ext.close()
+
+
+async def test_release_overflow_warns_and_retains_the_newest(
+    harness: BridgeHarness, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bridge = harness.bridge
+    monkeypatch.setattr(bridge, "MAX_PENDING_RELEASES", 2)
+    for i in range(3):
+        await bridge.release_tabs_in_browser({i: f"e{i}"})
+    assert "overflow" in caplog.text
+    ext = await FakeExtension.connect(harness.url)
+    try:
+        await ext.handshake()
+        for i in (1, 2):
+            req = await asyncio.wait_for(ext.recv(), 1)
+            assert req.body["args"]["tabs"] == [{"tabId": i, "epoch": f"e{i}"}]
+            await ext.send("tool_result", {"ok": True}, id=req.id)
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(ext.recv(), 0.1)
+    finally:
+        await ext.close()
+
+
 async def test_tool_call_error_propagates(harness: BridgeHarness) -> None:
     ext = await FakeExtension.connect(harness.url)
     try:
