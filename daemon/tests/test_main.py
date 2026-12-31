@@ -327,6 +327,21 @@ async def test_doctor_does_not_fail_on_live_broker(
     assert "Some checks FAILED" not in out
 
 
+async def test_doctor_fails_on_a_broker_from_before_a_protocol_change(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After an update the old broker lives on, and no new session can attach."""
+    import sallyport_daemon.__main__ as m
+
+    monkeypatch.setattr(m, "_probe_bind", lambda host, port: (False, "cannot bind: in use"))
+    monkeypatch.setattr(m, "_port_held_by_broker", lambda port, cfg: True)
+    monkeypatch.setattr(m, "_describe_port_holder", lambda port, cfg: [])
+    (tmp_path / "daemon-10086.pid").write_text('{"pid": 1, "version": "0.28.0", "mode": "broker"}')
+    ns = parse_args(["--secret-file", str(tmp_path / "s"), "--port", "10086", "doctor"])
+    assert await amain(ns) == 1
+    assert "doctor --stop-broker" in capsys.readouterr().out
+
+
 def test_shim_failure_message_names_causes_and_paths(tmp_path: Path) -> None:
     """A refused broker handshake surfaces as a bare BrokerError symptom; the
     shim message must translate it into the two real causes (secret mismatch,
@@ -916,6 +931,8 @@ def test_find_sallyport_processes_excludes_self() -> None:
         "/opt/homebrew/bin/uvx sallyport-daemon --port 10087",
         "uv tool run --from /src/sallyport sallyport-daemon",
         "pipx run --python=3.12 sallyport-daemon",
+        "uv run --frozen sallyport-daemon serve",
+        "uv run --project /src/sallyport --no-sync -- sallyport-daemon",
     ],
 )
 def test_a_command_that_runs_the_daemon_is_recognised(command: str) -> None:
@@ -937,6 +954,8 @@ def test_a_command_that_runs_the_daemon_is_recognised(command: str) -> None:
         "uv run --with sallyport-daemon python watch.py",
         "uv run --an-option-we-do-not-know sallyport-daemon python watch.py",
         "uv pip install sallyport-daemon",
+        "uv run --project",
+        "uv",
         "python3 -m",
         "rsync -a /src/sallyport_daemon host:",
     ],

@@ -305,6 +305,27 @@ describe('an answer made of two pages, or of two states of one', () => {
     expect(await pollFor(TAB, parseWaitFor(wait, 'click')!)).toMatchObject({ found: false });
   });
 
+  it('says so when the second page is off the allowlist, also on its last look', async () => {
+    before = (method, params) => {
+      if (method === 'Runtime.evaluate' && params.expression === 'document.body') commit(B);
+    };
+    const wait = { selector: '#only-on-a', text: 'text of', timeoutMs: 0 };
+    await expect(call('wait_for', wait)).rejects.toMatchObject({ code: 'domain_not_allowed' });
+  });
+
+  it('a capture is not started over when the time of the call is up', async () => {
+    const { captureDocument } = await import('../src/tools/document-gate.js');
+    let shots = 0;
+    const shoot = async (): Promise<void> => {
+      shots++;
+      commit(url === A ? C : A);
+    };
+    await expect(captureDocument(TAB, Date.now() - 50_001, shoot)).rejects.toMatchObject({
+      code: 'page_changed',
+    });
+    expect(shots).toBe(1);
+  });
+
   it('a read that breaks off because the page changed is done again', async () => {
     before = (method) => {
       if (method === 'Runtime.callFunctionOn' && url === A) commit(C);
@@ -449,6 +470,8 @@ describe('evaluate', () => {
     expect(boundExpression('/* "use strict" */ 1', A, 'moved')).not.toMatch(/^'use strict'/);
     expect(boundExpression("'use strict'.length", A, 'moved')).not.toMatch(/^'use strict'/);
     expect(boundExpression("'use strict' // on\nrun()", A, 'moved')).toMatch(/^'use strict'/);
+    expect(boundExpression("'use strict'\n--n; m = 1", A, 'moved')).toMatch(/^'use strict'/);
+    expect(boundExpression("'use strict' + n", A, 'moved')).not.toMatch(/^'use strict'/);
   });
 
   it("does not run twice because the page's own error looks like the marker", async () => {

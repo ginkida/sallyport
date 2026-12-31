@@ -20,6 +20,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .protocol import PROTOCOL_VERSION
+
 
 def daemon_version() -> str:
     """Installed package version, best-effort (editable installs included)."""
@@ -47,6 +49,7 @@ def write_pidfile(path: Path, port: int, *, mode: str | None = None) -> None:
         "pid": os.getpid(),
         "port": port,
         "version": daemon_version(),
+        "protocol": PROTOCOL_VERSION,
         "started_at": time.time(),
     }
     if mode is not None:

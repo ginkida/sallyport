@@ -295,7 +295,13 @@ class Bridge:
         try:
             if isinstance(raw, bytes):
                 raise ProtocolError("binary frame before hello")
-            env = self._signer.verify(self._parse_json(raw))
+            frame = self._parse_json(raw)
+            if isinstance(spoken := frame.get("v"), int) and spoken < PROTOCOL_VERSION:
+                raise ProtocolError(
+                    f"hello speaks wire protocol {spoken}, not {PROTOCOL_VERSION} "
+                    "(extension older than this daemon? update and reload it)"
+                )
+            env = self._signer.verify(frame)
             if env.type != "hello":
                 raise ProtocolError(f"expected hello, got {env.type!r}")
             peer_nonce = self._check_hello(env.body, challenge)

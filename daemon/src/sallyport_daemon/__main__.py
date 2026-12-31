@@ -63,7 +63,7 @@ from .pidfile import (
     status_path,
     write_pidfile,
 )
-from .protocol import ProtocolError, Signer
+from .protocol import PROTOCOL_VERSION, ProtocolError, Signer
 from .secret import DEFAULT_PATH, check_perms, encode_b64, load_or_create
 
 DEFAULT_HOST = "127.0.0.1"
@@ -343,6 +343,11 @@ _LAUNCHERS = frozenset({"uv", "uvx", "pipx"})
 _LAUNCHER_OPTIONS = frozenset(
     {"--directory", "--project", "--python", "-p", "--from", "--spec", "--with", "--env-file"}
 )
+_LAUNCHER_FLAGS = frozenset(
+    {"--", "--frozen", "--locked", "--no-sync", "--no-project", "--isolated", "--offline"}
+    | {"--quiet", "-q", "--verbose", "-v", "--no-cache"}
+)
+_LAUNCHER_KNOWN = _LAUNCHER_OPTIONS | _LAUNCHER_FLAGS
 
 
 def _is_daemon_command(command: str) -> bool:
@@ -367,10 +372,11 @@ def _is_daemon_command(command: str) -> bool:
         i = 1
         while argv[i : i + 1] in (["tool"], ["run"]):
             i += 1
+        unsure = False
         while i < len(argv) and argv[i].startswith("-"):
+            # Behind an option we do not know it may be that option's value.
+            unsure = argv[i] not in _LAUNCHER_KNOWN and "=" not in argv[i]
             i += 2 if argv[i] in _LAUNCHER_OPTIONS else 1
-        # Behind an option we do not know it may be that option's value.
-        unsure = argv[i - 1].startswith("-") and "=" not in argv[i - 1]
         return argv[i : i + 1] == ["sallyport-daemon"] and not unsure
     i = 0
     if _INTERPRETER.fullmatch(names[0]):
@@ -895,8 +901,18 @@ def _run_doctor(args: argparse.Namespace, secret: bytes, created: bool, secret_p
     # POSITIVELY-identified broker relaxes the check; an unknown/foreign holder
     # still fails.
     if not port_ok and _port_held_by_broker(args.port, secret_path.parent):
+        # `protocol` is missing from the pidfile of a daemon that spoke 1.
+        recorded = read_pidfile(pidfile_path(secret_path.parent, args.port)) or {}
+        spoken = recorded.get("protocol", 1) if recorded else PROTOCOL_VERSION
         checks.append(
             (True, f"port {args.port} held by your broker — new sessions auto-attach as shims")
+            if spoken == PROTOCOL_VERSION
+            else (
+                False,
+                f"port {args.port} held by a broker of another Sallyport version (wire protocol "
+                f"{spoken}, this one speaks {PROTOCOL_VERSION}) — new sessions cannot attach; "
+                "stop it with `sallyport-daemon doctor --stop-broker`",
+            )
         )
     else:
         checks.append((port_ok, port_msg))
@@ -1315,11 +1331,12 @@ def _shim_failure_message(err: BrokerError, *, sock_path: Path, secret_path: Pat
     'broker closed before hello_ack'."""
     return (
         f"Sallyport: could not attach to the broker at {sock_path} ({err}). "
-        f"Two usual causes: (1) the broker was started with a different secret "
+        f"Three usual causes: (1) the broker was started with a different secret "
         f"than this session reads from {secret_path} — align them (copy the "
         f"broker's secret, or delete it so both regenerate together); (2) the "
         f"broker is at its client cap (MAX_BROKER_CLIENTS={MAX_BROKER_CLIENTS}) — "
-        f"free a slot. The broker owns the port, so this session can't start "
+        f"free a slot; (3) it was started by another Sallyport version, before an "
+        f"update — stop it. The broker owns the port, so this session can't start "
         f"standalone; fix the cause and retry, or stop it with "
         f"`sallyport-daemon doctor --stop-broker` to run standalone."
     )

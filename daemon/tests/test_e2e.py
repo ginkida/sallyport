@@ -235,7 +235,9 @@ async def test_hello_without_a_challenge_names_the_outdated_extension(
 ) -> None:
     ext = await FakeExtension.connect(harness.url)
     await ext.recv_challenge()
-    await ext.send("hello", {"extensionVersion": "0.28.0"})
+    # What 0.28.0 really sends, as soon as the socket is open.
+    old = {"v": 1, "ts": 1, "nonce": "n", "type": "hello", "body": {}, "mac": "x"}
+    await ext.ws.send(json.dumps(old))
     await _refused(ext.ws)
     error = harness.bridge._last_handshake_error  # noqa: SLF001
     assert error is not None

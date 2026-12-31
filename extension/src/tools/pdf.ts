@@ -57,12 +57,12 @@ export function checkPdfSize(base64: string): void {
   }
 }
 
-export const printToPdf: Tool = async (args) => {
+export const printToPdf: Tool = async (args, ctx) => {
   const print = parsePrintArgs(args);
   const tab = await resolveTab(args);
   await ensureAllowed(tab.url);
   await attach(tab.id!);
-  const { value: out, url } = await captureDocument(tab.id!, () =>
+  const { value: out, url } = await captureDocument(tab.id!, ctx?.startedAt, () =>
     cdp<{ data: string }>(tab.id!, 'Page.printToPDF', {
       landscape: print.landscape,
       printBackground: print.printBackground,

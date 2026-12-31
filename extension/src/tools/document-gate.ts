@@ -8,7 +8,7 @@
  * NEXT page. The two helpers here close that from both sides. */
 
 import { CALL_GROUP, cdp } from './cdp.js';
-import { MIN_STEP_MS, raceDeadline, stepDeadlineMs } from './budget.js';
+import { budgetLeft, MIN_STEP_MS, raceDeadline, stepDeadlineMs } from './budget.js';
 import { BridgeError } from './errors.js';
 import { ensureAllowed, ensureDocumentAllowed, ensureStillAllowed, settledTab } from './gates.js';
 import { mintLoaderId } from './resolve.js';
@@ -76,9 +76,11 @@ export async function readDocument<T>(
  * the same one, nobody can say which page is in the picture: taken again. */
 export async function captureDocument<T>(
   tabId: number,
+  startedAt: number | undefined,
   capture: () => Promise<T>,
 ): Promise<{ value: T; url: string | undefined }> {
   for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+    if (attempt > 0 && budgetLeft(startedAt, Date.now()) <= 0) break;
     const from = await ensureStillAllowed(tabId);
     const value = await capture();
     const url = await ensureStillAllowed(tabId);
@@ -107,7 +109,7 @@ function addressOf(url: string): string {
  * Written so that a block comment can match in one way only: with a lazy
  * `[^]*?` a script headed by thirty of them froze the worker (2^n ways). */
 const STRICT_DIRECTIVE =
-  /^(?:\s|\/\/[^\n]*\n|\/\*[^*]*\*+(?:[^/*][^*]*\*+)*\/)*(['"])use strict\1(?!\s*(?:[.,([+*%&|?=<>^`-]|\/[^/*]|in\b|instanceof\b))/;
+  /^(?:\s|\/\/[^\n]*\n|\/\*[^*]*\*+(?:[^/*][^*]*\*+)*\/)*(['"])use strict\1(?!\s*(?:[.,([*%&|?=<>^`]|[+-](?![+-])|\/[^/*]|in\b|instanceof\b))/;
 
 /** `code`, refusing to start anywhere but at `url`.
  *

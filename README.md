@@ -559,7 +559,7 @@ calling it done.
 
 `CHANGELOG.md` tracks every notable change; the project uses
 [Semantic Versioning](https://semver.org/). The wire protocol version is
-**1** — bump only on incompatible changes and update the cross-language
+**2** — bump only on incompatible changes and update the cross-language
 vector tests in the same commit.
 
 ## License

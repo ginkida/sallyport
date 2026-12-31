@@ -615,6 +615,8 @@ async function pollLoop(
         : await answered(readCondition(ch, spec));
     const onePage =
       reading.holds !== true || !combined || (await answered(mintLoaderId(tabId))) === asked;
+    // The page it moved on to may be off the allowlist: this may be the last tick.
+    if (!onePage) await ensureStillAllowed(tabId);
     const { holds, matchedText }: Reading = onePage ? reading : { holds: null };
     const probeMs = Date.now() - readAt;
     if (holds === true) {

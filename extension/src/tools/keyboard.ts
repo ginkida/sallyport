@@ -109,24 +109,33 @@ async function dispatchKeys(
   keysStr: string,
   allowPassword: boolean,
   startedAt: number | undefined,
-): Promise<void> {
+  frameUrl: string,
+): Promise<string> {
   const os = await getOs();
   const modKey = os === 'mac' ? MODIFIERS.cmd : MODIFIERS.ctrl;
   const segments = keysStr.trim().split(/\s+/);
+  let reached = frameUrl;
+  let sent = 0;
   for (let s = 0; s < segments.length; s++) {
     try {
-      await dispatchSegment(tabId, segments[s], s > 0, modKey, allowPassword, startedAt);
+      const to = await dispatchSegment(tabId, segments[s], s > 0, modKey, allowPassword, startedAt);
+      if (to === null) continue;
+      sent++;
+      reached = to || reached;
     } catch (e) {
-      if (s === 0 || !(e instanceof BridgeError)) throw e;
+      if (sent === 0 || !(e instanceof BridgeError)) throw e;
       throw new BridgeError(
         e.code,
-        `${e.message} — stopped at key ${s + 1} of ${segments.length}: the ${s} before it ` +
+        `${e.message} — stopped at key ${s + 1} of ${segments.length}: the ${sent} before it ` +
           'WERE sent, so do not repeat the whole sequence',
       );
     }
   }
+  return reached;
 }
 
+/** Presses one key or chord. Returns the address of the document it went to, ''
+ * when the caller has just established that, null when there was no key in it. */
 async function dispatchSegment(
   tabId: number,
   seg: string,
@@ -134,88 +143,89 @@ async function dispatchSegment(
   modKey: { bit: number; key: string; code: string; vkc: number },
   allowPassword: boolean,
   startedAt: number | undefined,
-): Promise<void> {
-  {
-    // Re-assert the password gate before every character-typing segment (after
-    // the first — the up-front probe covers that). Focus can move mid-sequence in
-    // ways no key list captures: Tab's default action, Space/Enter ACTIVATING the
-    // focused control, or a site keydown handler calling `.focus()` on any key.
-    // So instead of enumerating focus-movers, we re-probe before depositing each
-    // character — `<mover> secret` can never land the credential in a password
-    // field the up-front probe never saw, and the throw fires force-redaction.
-    // A segment that types nothing (Tab, Backspace, mod+v) is only held to the
-    // allowlist of the frame it goes to: tabbing PAST a password field is fine.
-    // For those the cheap question comes first — the full walk reads the whole
-    // page, and forty ArrowDowns on a long one would outlast the call.
-    if (reprobe) {
-      const passwordOk = allowPassword || !segmentTypesText(seg);
-      const onPage =
-        passwordOk &&
-        (await focusIsOnPageItself(tabId, startedAt, () => focusProbeTimedOut('send_keys')));
-      if (!onPage) await ensureNotPasswordField(tabId, passwordOk, 'send_keys', startedAt);
-    }
-    // Every segment is its own input event, and the one before may have
-    // navigated the tab. AFTER the probe: a navigation holds that one back, so
-    // it may have been answered by the page the tab arrived at.
-    await ensureStillAllowed(tabId);
-    const parts = seg
-      .split('+')
-      .map((p) => p.trim())
-      .filter(Boolean);
-    if (parts.length === 0) return;
-    let modBits = 0;
-    const mods: { bit: number; key: string; code: string; vkc: number }[] = [];
-    for (let i = 0; i < parts.length - 1; i++) {
-      const p = parts[i].toLowerCase();
-      const m = p === 'mod' ? modKey : MODIFIERS[p];
-      if (!m) throw new BridgeError('bad_key', `send_keys: not a modifier: "${parts[i]}"`);
-      modBits |= m.bit;
-      mods.push(m);
-    }
-    const spec = resolveKey(parts[parts.length - 1]);
-    const shifted =
-      (modBits & MODIFIERS.shift.bit) !== 0 && spec.key.length === 1 && /^[a-z]$/.test(spec.key)
-        ? { ...spec, key: spec.key.toUpperCase(), text: spec.key.toUpperCase() }
-        : spec;
+): Promise<string | null> {
+  // Re-assert the password gate before every character-typing segment (after
+  // the first — the up-front probe covers that). Focus can move mid-sequence in
+  // ways no key list captures: Tab's default action, Space/Enter ACTIVATING the
+  // focused control, or a site keydown handler calling `.focus()` on any key.
+  // So instead of enumerating focus-movers, we re-probe before depositing each
+  // character — `<mover> secret` can never land the credential in a password
+  // field the up-front probe never saw, and the throw fires force-redaction.
+  // A segment that types nothing (Tab, Backspace, mod+v) is only held to the
+  // allowlist of the frame it goes to: tabbing PAST a password field is fine.
+  // For those the cheap question comes first — the full walk reads the whole
+  // page, and forty ArrowDowns on a long one would outlast the call.
+  let framed: string | null = null;
+  if (reprobe) {
+    const passwordOk = allowPassword || !segmentTypesText(seg);
+    const onPage =
+      passwordOk &&
+      (await focusIsOnPageItself(tabId, startedAt, () => focusProbeTimedOut('send_keys')));
+    if (!onPage) framed = await ensureNotPasswordField(tabId, passwordOk, 'send_keys', startedAt);
+  }
+  // Every segment is its own input event, and the one before may have
+  // navigated the tab. AFTER the probe: a navigation holds that one back, so
+  // it may have been answered by the page the tab arrived at.
+  const page = await ensureStillAllowed(tabId);
+  const reached = reprobe ? (framed ?? page ?? '') : '';
+  const parts = seg
+    .split('+')
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (parts.length === 0) return null;
+  let modBits = 0;
+  const mods: { bit: number; key: string; code: string; vkc: number }[] = [];
+  for (let i = 0; i < parts.length - 1; i++) {
+    const p = parts[i].toLowerCase();
+    const m = p === 'mod' ? modKey : MODIFIERS[p];
+    if (!m) throw new BridgeError('bad_key', `send_keys: not a modifier: "${parts[i]}"`);
+    modBits |= m.bit;
+    mods.push(m);
+  }
+  const spec = resolveKey(parts[parts.length - 1]);
+  const shifted =
+    (modBits & MODIFIERS.shift.bit) !== 0 && spec.key.length === 1 && /^[a-z]$/.test(spec.key)
+      ? { ...spec, key: spec.key.toUpperCase(), text: spec.key.toUpperCase() }
+      : spec;
 
-    let cur = 0;
-    for (const m of mods) {
-      cur |= m.bit;
-      await cdp(tabId, 'Input.dispatchKeyEvent', {
-        type: 'keyDown',
-        modifiers: cur,
-        key: m.key,
-        code: m.code,
-        windowsVirtualKeyCode: m.vkc,
-      });
-    }
-    const onlyShift = (modBits & ~MODIFIERS.shift.bit) === 0 && shifted.text !== undefined;
+  let cur = 0;
+  for (const m of mods) {
+    cur |= m.bit;
     await cdp(tabId, 'Input.dispatchKeyEvent', {
       type: 'keyDown',
-      modifiers: modBits,
-      key: shifted.key,
-      code: shifted.code,
-      windowsVirtualKeyCode: shifted.vkc,
-      ...(onlyShift ? { text: shifted.text } : {}),
+      modifiers: cur,
+      key: m.key,
+      code: m.code,
+      windowsVirtualKeyCode: m.vkc,
     });
+  }
+  const onlyShift = (modBits & ~MODIFIERS.shift.bit) === 0 && shifted.text !== undefined;
+  await cdp(tabId, 'Input.dispatchKeyEvent', {
+    type: 'keyDown',
+    modifiers: modBits,
+    key: shifted.key,
+    code: shifted.code,
+    windowsVirtualKeyCode: shifted.vkc,
+    ...(onlyShift ? { text: shifted.text } : {}),
+  });
+  await cdp(tabId, 'Input.dispatchKeyEvent', {
+    type: 'keyUp',
+    modifiers: modBits,
+    key: shifted.key,
+    code: shifted.code,
+    windowsVirtualKeyCode: shifted.vkc,
+  });
+  for (let i = mods.length - 1; i >= 0; i--) {
+    cur &= ~mods[i].bit;
     await cdp(tabId, 'Input.dispatchKeyEvent', {
       type: 'keyUp',
-      modifiers: modBits,
-      key: shifted.key,
-      code: shifted.code,
-      windowsVirtualKeyCode: shifted.vkc,
+      modifiers: cur,
+      key: mods[i].key,
+      code: mods[i].code,
+      windowsVirtualKeyCode: mods[i].vkc,
     });
-    for (let i = mods.length - 1; i >= 0; i--) {
-      cur &= ~mods[i].bit;
-      await cdp(tabId, 'Input.dispatchKeyEvent', {
-        type: 'keyUp',
-        modifiers: cur,
-        key: mods[i].key,
-        code: mods[i].code,
-        windowsVirtualKeyCode: mods[i].vkc,
-      });
-    }
   }
+  return reached;
 }
 
 function focusProbeTimedOut(tool: string): BridgeError {
@@ -473,13 +483,13 @@ export const sendKeys: Tool = async (args, ctx) => {
   await attach(tab.id!);
   const allowPassword = args.allowPassword === true;
   const url = await ensureDocumentAllowed(tab.id!, ctx?.startedAt);
-  const frameUrl = await ensureNotPasswordField(
+  const focusedUrl = await ensureNotPasswordField(
     tab.id!,
     allowPassword,
     'send_keys',
     ctx?.startedAt,
   );
-  await dispatchKeys(tab.id!, keys, allowPassword, ctx?.startedAt);
+  const frameUrl = await dispatchKeys(tab.id!, keys, allowPassword, ctx?.startedAt, focusedUrl);
   // `send_keys 'Enter'` IS the submit of most search/login flows, so it was the
   // one action tool guaranteed to be followed by a wait_for. Same shared engine
   // as click/fill; a failure inside the wait stays non-fatal, so the keystrokes

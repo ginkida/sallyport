@@ -204,7 +204,7 @@ async function readPixelScale(tabId: number, metrics: LayoutMetrics): Promise<Pi
   return pixelScale(zoom, Math.max(browserOwned ?? 0, fromPage) || undefined);
 }
 
-export const screenshot: Tool = async (args) => {
+export const screenshot: Tool = async (args, ctx) => {
   const region = parseRegion(args.region);
   const maxWidth = parseMaxWidth(args.maxWidth);
   const bringToFront = args.bringToFront === true;
@@ -224,7 +224,7 @@ export const screenshot: Tool = async (args) => {
   const params: Record<string, unknown> = { format };
   if (format === 'jpeg') params.quality = typeof args.quality === 'number' ? args.quality : 80;
 
-  const { value: out, url } = await captureDocument(tab.id!, async () => {
+  const { value: out, url } = await captureDocument(tab.id!, ctx?.startedAt, async () => {
     // A clip DOES make Chrome resize the widget browser-side
     // (page_handler.cc SetSize + restore), but it applies a compensating device
     // emulation at the same time, so the page does NOT observe a reflow or a

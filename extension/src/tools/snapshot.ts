@@ -311,7 +311,7 @@ async function scopedSnapshot(
   // Document stamp first — before the scope is even resolved (see
   // buildSnapshotTree for why "before" is the safe side).
   const loaderId = await mintLoaderId(tabId);
-  const samePage = pinned.loaderId === loaderId || pinned.loaderId === null || loaderId === null;
+  const samePage = loaderId !== null && pinned.loaderId === loaderId;
   const rootObjectId =
     pinned.objectId !== undefined && samePage
       ? pinned.objectId

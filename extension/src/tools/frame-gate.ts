@@ -7,7 +7,7 @@
  * frame is held to the allowlist by its own address, as `fill` does for an
  * editor frame. An address that cannot be established is a refusal. */
 
-import { boundedProbe } from './budget.js';
+import { boundedProbe, budgetLeft, raceDeadline } from './budget.js';
 import { CALL_GROUP, cdp } from './cdp.js';
 import { BridgeError } from './errors.js';
 import { FRAME_OWNER_TAGS, frameGateUrl, type FrameTreeNode } from './frames.js';
@@ -123,8 +123,9 @@ export async function ensurePointAllowed(
   startedAt?: number,
 ): Promise<string> {
   const frames: AttachedFrames = { ids: [], closed: false };
+  let url: string;
   try {
-    return await boundedProbe(
+    url = await boundedProbe(
       () => gatePoint(tabId, x, y, tool, frames),
       startedAt,
       () =>
@@ -138,9 +139,25 @@ export async function ensurePointAllowed(
     // Here and not in `gatePoint`, which a frame that never answers leaves
     // hanging past the deadline.
     frames.closed = true;
-    for (const targetId of frames.ids) await letGo(targetId);
+    await raceDeadline(
+      Promise.all(frames.ids.map(letGo)),
+      RELEASE_DEADLINE_MS,
+      () => new Error('release timed out'),
+    ).catch(() => undefined);
   }
+  // The event goes out next: not for a caller who has been told it failed.
+  if (budgetLeft(startedAt, Date.now()) <= 0) {
+    throw new BridgeError(
+      'page_navigating',
+      `${tool}: the call ran out of time before this input — it was not sent; check the page, ` +
+        'then retry',
+    );
+  }
+  return url;
 }
+
+/** How long the release of a frame may hold up the input. */
+const RELEASE_DEADLINE_MS = 1_000;
 
 type AttachedFrames = { ids: string[]; closed: boolean };
 

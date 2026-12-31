@@ -319,6 +319,23 @@ describe('what a keyboard call reports', () => {
     expect((await lastAudit()).url).toBe('https://app.example.com/editor');
   });
 
+  it('and the one the last key went to, when focus moved on the way', async () => {
+    children = [{ id: 'ed', url: 'https://app.example.com/editor' }];
+    focused = 'ed';
+    onInput = () => {
+      focused = 'top';
+    };
+    await call('send_keys', { keys: 'Tab x' });
+    expect((await lastAudit()).url).toBe(PAGE);
+  });
+
+  it('does not count a segment without a key as sent', async () => {
+    const refused = call('send_keys', { keys: '+ BadKey' });
+    await expect(refused).rejects.toMatchObject({ code: 'bad_key' });
+    await expect(refused).rejects.not.toThrow(/WERE sent/);
+    expect(input).toEqual([]);
+  });
+
   it('says how much of a sequence was sent before it stopped', async () => {
     onInput = () => {
       focused = '';
@@ -410,6 +427,23 @@ describe('a mouse event over a frame', () => {
       await refused;
       expect(attachedTargets).toEqual([]);
       expect(input).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not click once the time of the call is up, though the frame let go late', async () => {
+    vi.useFakeTimers();
+    try {
+      hits = { '': { frameId: 'top', node: OWNER }, far: { frameId: 'far', node: {} } };
+      targets = { far: 'https://app.example.com/frame' };
+      const { ensurePointAllowed } = await import('../src/tools/frame-gate.js');
+      chrome.debugger.detach = (() => new Promise(() => undefined)) as never;
+      const settled = vi.fn();
+      const late = ensurePointAllowed(TAB, 200, 200, 'mouse_click', Date.now() - 49_500);
+      late.catch((e: { code?: string }) => settled(e.code));
+      await vi.advanceTimersByTimeAsync(1_100);
+      expect(settled).toHaveBeenCalledWith('page_navigating');
     } finally {
       vi.useRealTimers();
     }
