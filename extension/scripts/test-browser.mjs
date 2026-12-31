@@ -1695,9 +1695,21 @@ try {
       async () => (await agentTabs()).find((t) => t.group === openerGroup && t.tabId !== opener),
       'the late page of the opener adopted',
     );
+    // Chrome shows such a page at once, and headless Chrome focuses its window
+    // for it. In front of a person it is handed back, otherwise closed.
+    const inFront = await workerEval(`(async () => {
+      const tab = await chrome.tabs.get(${popup.tabId});
+      const win = await chrome.windows.get(tab.windowId);
+      const human = frugalityTest.agentTabInfo().find(t => t.tabId === ${popup.tabId}).human;
+      return {human, front: tab.active && win.focused};
+    })()`);
+    console.log(`  late page: ${JSON.stringify(inFront)}`);
     await mcp.close();
     mcp = undefined;
-    await waitForRelease([opener, popup.tabId], []);
+    await waitForRelease(
+      [opener, popup.tabId],
+      inFront.human || inFront.front ? [popup.tabId] : [],
+    );
     // One that a call was still opening:
     await openBrokerClient('session-mid-create');
     const known = new Set((await agentTabs()).map((t) => t.tabId));
