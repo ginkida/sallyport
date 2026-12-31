@@ -36,6 +36,19 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+it('lets a fresh call of that session open one with the time of its own', async () => {
+  const old = Date.now();
+  const first = createAgentTab('https://a.example/', 'one');
+  const stale = createAgentTab('https://b.example/', 'two', () => ensureTimeLeft(old));
+  const refused = expect(stale).rejects.toMatchObject({ code: 'page_navigating' });
+  await vi.advanceTimersByTimeAsync(55_000);
+  const fresh = Date.now();
+  const again = createAgentTab('https://c.example/', 'two', () => ensureTimeLeft(fresh));
+  await vi.advanceTimersByTimeAsync(130_000);
+  await Promise.all([first, refused, again]);
+  expect(created).toEqual(['https://a.example/', 'https://c.example/']);
+});
+
 it('opens no window for a session whose call ran out behind that of another', async () => {
   const startedAt = Date.now();
   const first = createAgentTab('https://a.example/', 'one');

@@ -552,6 +552,43 @@ describe('a navigation that never answers', () => {
     }
   });
 
+  it('is told apart from a page that is merely slow: that one is set up in full', async () => {
+    const { setSettings } = await import('../src/storage.js');
+    await setSettings({ handleDialogs: true });
+    vi.useFakeTimers();
+    try {
+      let first = true;
+      slow = (method) => {
+        if (!first || method !== 'Page.setWebLifecycleState') return undefined;
+        first = false;
+        return new Promise<void>((go) => setTimeout(go, 12_000));
+      };
+      const out = call('handle_dialog', { action: 'accept' });
+      await vi.advanceTimersByTimeAsync(13_000);
+      expect(await out).toMatchObject({ enabled: true, armed: { action: 'accept' } });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('leaves no setup behind that would undo a newer setting', async () => {
+    const { attach } = await import('../src/tools/cdp.js');
+    const sent: string[] = [];
+    before = (method) => void sent.push(method);
+    vi.useFakeTimers();
+    try {
+      pendingUrl = B;
+      const refused = expect(attach(TAB)).rejects.toMatchObject({ code: 'page_navigating' });
+      await vi.advanceTimersByTimeAsync(12_000);
+      await refused;
+      commit(C);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(sent).toEqual(['Page.setWebLifecycleState']); // sent before it gave up
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('is reported as such within the call, with nothing done', async () => {
     pendingUrl = B;
     const { ensureDocumentAllowed } = await import('../src/tools/gates.js');
@@ -655,6 +692,11 @@ describe('a call whose time is up', () => {
     expect(error).toMatchObject({ code: 'page_navigating' });
     expect(keys.filter((k) => / a$/i.test(k))).toEqual([]);
     expect(keys.at(-1)).toMatch(/^keyUp Shift$/);
+    // It may have been part of a password: the audit row must not name it.
+    const { getAudit } = await import('../src/storage.js');
+    const row = (await getAudit()).at(-1)!;
+    expect(row).toMatchObject({ tool: 'send_keys', ok: false });
+    expect(JSON.stringify(row)).not.toMatch(/Shift\+a/);
   });
 
   it('says how many clicks of a series were sent before it ran out', async () => {
@@ -773,7 +815,9 @@ describe('a call whose time is up', () => {
     const { cancelPendingNavigation } = await import('../src/tools/quiet-leave.js');
     const stopped = vi.fn();
     slow = (method) => void (method === 'Page.stopLoading' && stopped());
-    expect(await cancelPendingNavigation(TAB, Date.now() - 48_000)).toBe(false);
+    await expect(cancelPendingNavigation(TAB, Date.now() - 48_000)).rejects.toMatchObject({
+      code: 'page_navigating',
+    });
     expect(stopped).not.toHaveBeenCalled();
   });
 

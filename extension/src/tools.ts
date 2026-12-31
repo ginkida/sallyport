@@ -254,6 +254,6 @@ export async function runTool(name: string, args: Record<string, unknown>): Prom
     if (used !== undefined && touchTab(used)) orderChanged = true;
     if (orderChanged) await persistEpochs();
     // The session may have ended while this call was opening a tab for it.
-    releaseLateTabs(group);
+    if (group !== undefined) releaseLateTabs();
   }
 }

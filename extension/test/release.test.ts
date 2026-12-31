@@ -546,8 +546,7 @@ describe('release by connection group', () => {
   it('releases what an ended session still opens, and only that', async () => {
     const calls = installChromeMock({ quietClose: true });
     mintEpoch(11, 'writer', 'a');
-    releaseLateTabs('a'); // still connected
-    releaseLateTabs(undefined);
+    releaseLateTabs(); // still connected
     await new Promise((r) => setTimeout(r, 5));
     expect(calls.closedQuietly).toEqual([]);
     dropEpoch(11);
@@ -555,7 +554,7 @@ describe('release by connection group', () => {
     // A `navigate` that was still opening its tab gets it only now.
     mintEpoch(12, 'writer', 'a');
     mintEpoch(13, 'writer', 'b');
-    releaseLateTabs('a');
+    releaseLateTabs();
     await vi.waitFor(() => expect(calls.closedQuietly).toEqual([12]));
     expect(getEpoch(13)).toBeDefined();
   });
@@ -565,7 +564,7 @@ describe('release by connection group', () => {
     await releaseTabs({ tabs: [], group: 'a', keep: true });
     await releaseTabs({ tabs: [], group: 'a' });
     mintEpoch(12, 'writer', 'a');
-    releaseLateTabs('a');
+    releaseLateTabs();
     await vi.waitFor(() => expect(tabIsOrphaned(12)).toBe(true));
     expect(calls.closedQuietly).toEqual([]);
   });
@@ -583,6 +582,49 @@ describe('release by connection group', () => {
     clearAllEpochs();
     await loadEpochs();
     expect(tabIsOrphaned(11)).toBe(true);
+  });
+
+  it('is not confirmed by a repeat while the first is yet to be saved', async () => {
+    installChromeMock({ quietClose: true });
+    mintEpoch(11, 'writer', 'a');
+    const args = { tabs: [], group: 'a', keep: true };
+    chrome.storage.session.set = () =>
+      new Promise((_, reject) => setTimeout(() => reject(new Error('quota')), 20));
+    const both = await Promise.allSettled([releaseTabs(args), releaseTabs(args)]);
+    expect(both.map((r) => r.status)).toEqual(['rejected', 'rejected']);
+  });
+
+  it('keeps a late tab when that was the setting as the session ended', async () => {
+    const calls = installChromeMock({ quietClose: true });
+    await setSettings({ keepAgentTabsOnDisconnect: true });
+    await releaseTabs({ tabs: [], group: 'a' });
+    await setSettings({ keepAgentTabsOnDisconnect: false });
+    mintEpoch(12, 'writer', 'a');
+    releaseLateTabs();
+    await vi.waitFor(() => expect(tabIsOrphaned(12)).toBe(true));
+    expect(calls.closedQuietly).toEqual([]);
+  });
+
+  it('touches nothing while paused, and looks again on the next ack', async () => {
+    const calls = installChromeMock({ quietClose: true });
+    mintEpoch(11, 'writer', 'a');
+    let finish = (): void => undefined;
+    const running = onTab(11, () => new Promise<void>((go) => (finish = go)));
+    const release = releaseTabs({ tabs: [], group: 'a' });
+    const refused = expect(release).rejects.toMatchObject({ code: 'paused' });
+    await new Promise((r) => setTimeout(r, 5));
+    await setSettings({ paused: true });
+    mintEpoch(12, 'writer', 'a');
+    releaseLateTabs();
+    finish();
+    await running;
+    await refused;
+    await new Promise((r) => setTimeout(r, 5));
+    expect(calls.closedQuietly).toEqual([]);
+    expect(calls.detached).toEqual([]);
+    await setSettings({ paused: false });
+    releaseLateTabs();
+    await vi.waitFor(() => expect(calls.closedQuietly).toEqual([11, 12]));
   });
 
   it('never stores the release group in the audit log', async () => {

@@ -1,5 +1,5 @@
 import { getSettings } from '../storage.js';
-import { ATTACH_DEADLINE_MS, CALL_BUDGET_MS, raceDeadline } from './budget.js';
+import { ATTACH_DEADLINE_MS, CALL_BUDGET_MS, NAVIGATION_WAIT_MS, raceDeadline } from './budget.js';
 import {
   clearConsole,
   ensureConsoleCapture,
@@ -292,24 +292,44 @@ export async function attach(tabId: number, dialogVersion = dialogRevocations())
     }
   }
   // The rest is asked of the RENDERER, and Chrome holds all of it while the tab
-  // is on its way to another page. One that starts right here must not hold the
-  // tab's call queue: the tool goes on, and its own gate deals with the page.
-  // The commands already sent take effect whenever the page gets to them.
-  await raceDeadline(
-    configureTab(tabId, dialogVersion, startedAt),
-    ATTACH_DEADLINE_MS,
-    () => new ConfigureTimeout(),
-  ).catch((e: unknown) => {
-    if (!(e instanceof ConfigureTimeout)) throw e;
-  });
+  // is on its way to another page. One that starts right here and never answers
+  // must not hold the tab's call queue. Any other page is waited for, however
+  // slow: the tool relies on what is set up here (capture, dialogs).
+  const job = { abandoned: false };
+  const configured = configureTab(tabId, dialogVersion, startedAt, job);
+  for (let ms = ATTACH_DEADLINE_MS; ; ms = 1_000) {
+    try {
+      return await raceDeadline(configured, ms, () => new StillConfiguring());
+    } catch (e) {
+      if (!(e instanceof StillConfiguring)) throw e;
+    }
+    if (Date.now() - startedAt < NAVIGATION_WAIT_MS || !(await isLeaving(tabId))) continue;
+    // Its later steps would apply settings that may have changed by then.
+    job.abandoned = true;
+    configured.catch(() => undefined);
+    throw new BridgeError(
+      'page_navigating',
+      'the tab is on its way to another page that has not answered yet — nothing was read ' +
+        'or done; retry once it has loaded, or navigate somewhere else',
+    );
+  }
 }
 
-class ConfigureTimeout extends Error {}
+class StillConfiguring extends Error {}
+
+async function isLeaving(tabId: number): Promise<boolean> {
+  try {
+    return !!(await chrome.tabs.get(tabId)).pendingUrl;
+  } catch {
+    return false; // gone: the command under way fails by itself
+  }
+}
 
 async function configureTab(
   tabId: number,
   dialogVersion: number,
   startedAt: number,
+  job: { abandoned: boolean },
 ): Promise<void> {
   // Read settings once and drive the opt-in, best-effort features below.
   // Capture is gated here so Runtime.enable/Network.enable/Page.enable are
@@ -324,7 +344,7 @@ async function configureTab(
   if (!attached.has(tabId)) return;
   switch (keepAwakeAction(settings.keepAwake)) {
     case 'enable':
-      await keepAwake(tabId);
+      await keepAwake(tabId, job);
       break;
     case 'disable':
       // Keep-awake is OFF — revoke the sticky focus emulation so the tab stops
@@ -334,6 +354,7 @@ async function configureTab(
       await releaseKeepAwake(tabId);
       break;
   }
+  if (job.abandoned) return;
   // Off: revoke once per attachment (the release helpers remember it), so a
   // capture this worker never saw — a session that outlived a worker restart —
   // still gets Network.disable / the 'console' release + Runtime.disable. Not
@@ -341,12 +362,13 @@ async function configureTab(
   // renderer-answered, so a wedged page must not hold up the tool call.
   if (settings.captureConsole) await ensureConsoleCapture(tabId, startedAt);
   else void releaseConsoleCapture(tabId);
+  if (job.abandoned) return;
   if (settings.captureNetwork) await ensureNetworkCapture(tabId);
   else void releaseNetworkCapture(tabId);
   // Dialog handling ACTS on the page (unlike console/network, which only
   // observe), so unlike those two, turning it off must actively stop it —
   // same off-path shape as keep-awake's releaseKeepAwake below.
-  if (dialogVersion !== dialogRevocations()) return;
+  if (job.abandoned || dialogVersion !== dialogRevocations()) return;
   if (settings.handleDialogs && !settings.paused) {
     await ensureDialogCapture(tabId);
   } else {
@@ -386,7 +408,7 @@ async function configureTab(
  * automated tabs awake" turns this off, and the next tool call then actively
  * DISABLES the focus emulation on the driven tab (see `releaseKeepAwake`), not
  * merely stops re-asserting it. */
-async function keepAwake(tabId: number): Promise<void> {
+async function keepAwake(tabId: number, job: { abandoned: boolean }): Promise<void> {
   const st = ownHygiene(tabId);
   if (st) st.awake = true;
   try {
@@ -394,6 +416,7 @@ async function keepAwake(tabId: number): Promise<void> {
   } catch {
     // older Chrome / command unavailable — proceed without
   }
+  if (job.abandoned) return;
   try {
     await cdp(tabId, 'Emulation.setFocusEmulationEnabled', { enabled: true });
   } catch {

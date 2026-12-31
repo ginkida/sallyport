@@ -18,7 +18,7 @@ import {
 } from './storage.js';
 import { badgeFromStatus } from './badge.js';
 import { extractHostname } from './format.js';
-import { adoptOpenedTab, agentTabRecord, dropEpoch, setBrokerMode } from './tools/ownership.js';
+import { adoptOpenedTab, dropEpoch, setBrokerMode } from './tools/ownership.js';
 import { loadEpochs, persistEpochs, reconcileWithLiveTabs } from './tools/ownership-store.js';
 import { forgetAgentWindow } from './tools/agent-window.js';
 import { installHumanInterestListeners } from './human-interest.js';
@@ -171,6 +171,7 @@ const bridge = new BridgeConnection({
     // order with the ack, so the tabs it considers are exactly those that
     // existed before this daemon could create any.
     void releaseStrandedTabs(boot);
+    releaseLateTabs();
   },
   runTool: async (name, args): Promise<ToolHandlerResult> => {
     try {
@@ -240,7 +241,7 @@ chrome.tabs.onCreated.addListener((tab) => {
   const url = tab.pendingUrl || tab.url;
   if (!adoptOpenedTab(tab.id, tab.openerTabId, url)) return;
   void persistEpochs();
-  releaseLateTabs(agentTabRecord(tab.id)?.group);
+  releaseLateTabs();
 });
 
 // "The human looked at this one" — the reaper's stop sign and what keeps an

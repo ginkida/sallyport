@@ -30,26 +30,26 @@ import { closeAgentTab, pageTargets } from './quiet-leave.js';
 
 const STORE_KEY = 'sallyport_epochs';
 
-/** The stored map could not be read, or is behind the one in memory. */
+/** The stored map could not be read. */
 let unread = false;
-let unsaved = false;
 
-/** Snapshot the in-memory epoch map into chrome.storage.session. */
-export async function persistEpochs(): Promise<void> {
+/** Snapshot the in-memory epoch map into chrome.storage.session. Returns whether
+ * that worked. */
+export async function persistEpochs(): Promise<boolean> {
   try {
     await chrome.storage.session.set({ [STORE_KEY]: serializeEpochs() });
-    unsaved = false;
+    return true;
   } catch {
     // best-effort: a failed persist only costs us reconciliation on next wake.
-    unsaved = true;
+    return false;
   }
 }
 
 /** For a release, which the daemon forgets once it is confirmed: would the next
- * worker know what this one does? Throws if not, and the daemon asks again. */
+ * worker know what this one does? Throws if not, and the daemon asks again.
+ * Always writes: another release may have a write under way that is yet to fail. */
 export async function requireEpochsSaved(): Promise<void> {
-  if (unsaved) await persistEpochs();
-  if (unread || unsaved) {
+  if (!(await persistEpochs()) || unread) {
     throw new BridgeError('error', 'the record of agent tabs could not be read or saved');
   }
 }

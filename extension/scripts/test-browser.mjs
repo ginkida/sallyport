@@ -37,6 +37,8 @@ let diagnostics = '';
 let fixtureRequests = 0;
 /** Clicks that reached /counter's button. */
 let frameClicks = 0;
+/** Requests for /never, which get no answer. */
+let heldRequests = 0;
 const server = createServer((req, res) => {
   fixtureRequests++;
   if (req.url?.startsWith('/data')) {
@@ -142,6 +144,14 @@ const server = createServer((req, res) => {
           '<script>document.addEventListener("keydown", () => { document.title = "typed"; });</script>',
       );
     }, 1500);
+  } else if (req.url?.startsWith('/never')) {
+    heldRequests++; // and no answer
+  } else if (req.url?.startsWith('/popper')) {
+    res.writeHead(200, { 'Content-Type': 'text/html' });
+    res.end(
+      '<!doctype html><button id="pop" style="position:fixed;inset:0;width:100%;height:100%"' +
+        ' onclick="setTimeout(() => window.open(\'/counter\'), 1500)">pop</button>',
+    );
   } else if (req.url?.startsWith('/wideframed')) {
     // Wider than a phone, so a mobile viewport shows it zoomed out.
     const port = server.address().port;
@@ -1672,6 +1682,53 @@ try {
       'PASS: broker session end closes agent tabs, hands human tabs back, and honors keep-on-disconnect',
     );
     await patchSettings({ keepAgentTabsOnDisconnect: false });
+
+    // Tabs the daemon never heard of. A page opened after the last reply:
+    await openBrokerClient('session-late-popup');
+    const agentTabs = () => workerEval('frugalityTest.agentTabInfo()');
+    const [opener] = await openAgentTabs(1);
+    value(await callTool('navigate', { url: fixtureUrl + '/popper', tabId: opener }));
+    const clicked = value(await callTool('mouse_click', { x: 50, y: 50, tabId: opener }));
+    assert.equal(clicked.openedTabs, undefined, 'the page must open its tab after the reply');
+    const openerGroup = (await agentTabs()).find((t) => t.tabId === opener).group;
+    const popup = await until(
+      async () => (await agentTabs()).find((t) => t.group === openerGroup && t.tabId !== opener),
+      'the late page of the opener adopted',
+    );
+    await mcp.close();
+    mcp = undefined;
+    await waitForRelease([opener, popup.tabId], []);
+    // One that a call was still opening:
+    await openBrokerClient('session-mid-create');
+    const known = new Set((await agentTabs()).map((t) => t.tabId));
+    void callTool('navigate', { url: fixtureUrl + '/never' }).catch(() => undefined);
+    await until(() => heldRequests > 0, 'the request of the new tab');
+    await mcp.close();
+    mcp = undefined;
+    // At the latest once that call gives up on the load (30 s).
+    await until(
+      async () =>
+        (await agentTabs()).every((t) => known.has(t.tabId)) &&
+        !(await workerEval(
+          `chrome.tabs.query({}).then(ts => ts.some(t => (t.pendingUrl || t.url || '').includes('/never')))`,
+        )),
+      'the tab of an unfinished navigate closed',
+      45000,
+    );
+    // And a session that ended while the extension was not connected:
+    await openBrokerClient('session-offline');
+    const offline = await openAgentTabs(2);
+    await popupMessage('PAUSE');
+    await until(async () => !value(await callTool('status')).connected, 'extension socket dropped');
+    await mcp.close();
+    mcp = undefined;
+    await new Promise((done) => setTimeout(done, 500));
+    await assertDriven(offline);
+    await popupMessage('RESUME');
+    await waitForRelease(offline, []);
+    console.log(
+      'PASS: a late page, a tab still being opened and an offline disconnect leave no tabs behind',
+    );
 
     await openBrokerClient('idle-nap');
     const [napTab, coverTab] = await openAgentTabs(2);

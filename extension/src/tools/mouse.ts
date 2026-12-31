@@ -130,7 +130,7 @@ function unsentClicks(sent: number, asked: number): { clicksSent?: number; note?
   if (sent === asked) return {};
   return {
     clicksSent: sent,
-    note: `the page navigated after click ${sent}, so the other ${asked - sent} were not sent`,
+    note: `the page navigated after click ${sent}, or did not say in time that it had not, so the other ${asked - sent} were not sent`,
   };
 }
 

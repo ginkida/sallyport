@@ -602,6 +602,20 @@ describe('a mouse event over a frame', () => {
     expect(input).toEqual(['mouseMoved', 'mousePressed', 'mouseReleased']);
   });
 
+  it('and one whose page would not say, without calling that a navigation', async () => {
+    let frames = 0;
+    const real = chrome.debugger.sendCommand;
+    chrome.debugger.sendCommand = (async (s: Source, method: string, params: Params) => {
+      if (method === 'Page.getFrameTree' && input.length > 1 && ++frames === 2) {
+        return { frameTree: { frame: { id: 'top', url: PAGE } } };
+      }
+      return real(s as never, method, params);
+    }) as never;
+    const out = await call('mouse_click', { x: 5, y: 5, clickCount: 2 });
+    expect(out).toMatchObject({ clicksSent: 1 });
+    expect((out as { note: string }).note).toMatch(/or did not say in time/);
+  });
+
   it('asks again before a second click', async () => {
     children = [{ id: 'pay', url: PAY }];
     onInput = () => {

@@ -234,7 +234,16 @@ export async function createAgentTab(
     creating.set(key, pending);
     void pending.catch(() => undefined).then(() => creating.delete(key));
   }
-  const win = await pending;
+  let win: chrome.windows.Window;
+  try {
+    win = await pending;
+  } catch (e) {
+    // The call that asked for the window ran out of time. This one has its own.
+    if (!isCreator && e instanceof BridgeError && e.code === 'page_navigating') {
+      return createAgentTab(url, session, ready);
+    }
+    throw e;
+  }
 
   if (!isCreator) {
     // Someone else's create made the window (and consumed its first tab for

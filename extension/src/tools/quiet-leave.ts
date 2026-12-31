@@ -66,6 +66,7 @@
 import { budgetLeft, raceDeadline } from './budget.js';
 import { CALL_GROUP, cdp, isAttached, onSessionDetached } from './cdp.js';
 import { agentTabRecord, isBrokerMode } from './ownership.js';
+import { BridgeError } from './errors.js';
 import { mainFrameLoaderId } from './resolve.js';
 
 /** How long a quiet close waits for the tab to be reported gone before
@@ -510,7 +511,8 @@ async function disarmInner(
  * navigation about to be issued on `tabId`, so it raises no prompt. Only for a tab `quietLeaveApproved`
  * approved; the caller has already attached. Never throws, bounded by
  * `DISARM_DEADLINE_MS` and by what the call has left: on any failure the
- * navigation simply goes ahead as it always did. Returns the handle to give it
+ * navigation simply goes ahead as it always did (except: see
+ * `cancelPendingNavigation`). Returns the handle to give it
  * back with (null = nothing was, or ever will be, changed), and the caller
  * MUST hand it to `rearmIfSameDocument` on every path out — success, a thrown
  * navigation, a cancelled one — in a `finally`.
@@ -546,13 +548,20 @@ export async function disarmBeforeUnload(
  * browser and cancels that navigation, releasing the held commands. Only when
  * one is pending (`pendingUrl`): on a committed page it would needlessly stop
  * subresource loads. The agent is about to navigate this tab anyway, so the
- * pending navigation was going to be replaced regardless. Best-effort, and not
- * at all when the call may run out before it can issue the replacement. */
+ * pending navigation was going to be replaced regardless. Best-effort; but a call
+ * that may run out before it can issue the replacement is refused here, before
+ * the load under way is stopped for nothing. */
 export async function cancelPendingNavigation(tabId: number, startedAt?: number): Promise<boolean> {
+  const tab = await chrome.tabs.get(tabId).catch(() => undefined);
+  if (!tab?.pendingUrl) return false;
+  if (budgetLeft(startedAt, Date.now()) <= 2 * DISARM_DEADLINE_MS) {
+    throw new BridgeError(
+      'page_navigating',
+      'the tab is still on its way to another page, and the call has too little time left to ' +
+        'replace that — the tab was left as it is; retry',
+    );
+  }
   try {
-    const tab = await chrome.tabs.get(tabId);
-    if (!tab.pendingUrl) return false;
-    if (budgetLeft(startedAt, Date.now()) <= 2 * DISARM_DEADLINE_MS) return false;
     await raceDeadline(cdp(tabId, 'Page.stopLoading'), DISARM_DEADLINE_MS, () => new Error('stop'));
     return true;
   } catch {

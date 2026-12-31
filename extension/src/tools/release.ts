@@ -29,6 +29,7 @@
 import { getSettings } from '../storage.js';
 import { CALL_BUDGET_MS } from './budget.js';
 import { detach } from './cdp.js';
+import { BridgeError } from './errors.js';
 import {
   agentTabInfo,
   agentTabRecord,
@@ -39,7 +40,7 @@ import {
   markOrphanedTab,
   tabIsOrphaned,
 } from './ownership.js';
-import { persistEpochs, requireEpochsSaved } from './ownership-store.js';
+import { requireEpochsSaved } from './ownership-store.js';
 import { closeAgentTab, inFrontOfHuman, pageTargets, type PageTargets } from './quiet-leave.js';
 import { onTab } from './tab-chain.js';
 import type { Tool } from './types.js';
@@ -103,10 +104,13 @@ async function releaseOne(
   entry: ReleaseEntry,
   keep: boolean,
   targets?: PageTargets,
-): Promise<{ released: boolean; closed: boolean; dropped: boolean }> {
+): Promise<{ released: boolean; closed: boolean }> {
+  // Pause may have come while this waited. The connection is gone then, so the
+  // daemon asks again, and `releaseLateTabs` looks again on its next ack.
+  if ((await getSettings()).paused) throw new BridgeError('paused', 'Sallyport is paused');
   const { tabId } = entry;
   const minted = getEpoch(tabId);
-  const skipped = { released: false, closed: false, dropped: false };
+  const skipped = { released: false, closed: false };
   if (!mayClose(entry, minted)) return skipped;
   // Handed back meanwhile counts as well (a repeat of this release, after the
   // person changed the setting): what is theirs by then is never closed.
@@ -133,7 +137,8 @@ async function releaseOne(
     try {
       if ((await closeAgentTab(tabId, { quietOnly: true, targets, unless: changed })) === 'quiet') {
         const mine = getEpoch(tabId) === minted;
-        return { released: true, closed: true, dropped: mine && dropEpoch(tabId) };
+        if (mine) dropEpoch(tabId);
+        return { released: true, closed: true };
       }
     } catch {
       // already gone — the hand-back below is a no-op on it
@@ -162,8 +167,8 @@ async function releaseOne(
   // reaper should take when a later session needs room (`planEviction`). Not a
   // close — the human may still want it, and if they so much as look at it the
   // reaper stops considering it for good.
-  const dropped = !changed() && markOrphanedTab(tabId);
-  return { released: true, closed: false, dropped };
+  if (!changed()) markOrphanedTab(tabId);
+  return { released: true, closed: false };
 }
 
 /** How long a release waits for its turn on a tab: no call acts past its budget,
@@ -199,7 +204,6 @@ async function releaseEntries(
   const keep = forceKeep || (await getSettings()).keepAgentTabsOnDisconnect;
   let released = 0;
   let closed = 0;
-  let changed = false;
   // One target lookup for the whole release, not one per tab.
   const targets = keep ? undefined : await pageTargets();
 
@@ -210,24 +214,25 @@ async function releaseEntries(
       const outcome = await releaseInTurn(entry, keep, targets);
       if (outcome.released) released++;
       if (outcome.closed) closed++;
-      if (outcome.dropped) changed = true;
     }
   };
   await Promise.all(Array.from({ length: RELEASE_CONCURRENCY }, work));
 
-  if (changed) await persistEpochs();
   await requireEpochsSaved();
   return { released, closed };
 }
 
-/** Release what a session that has ended still got hold of: the tab a `navigate`
- * was opening when it disconnected, a page one of its tabs opened meanwhile. */
-export function releaseLateTabs(group: string | undefined): void {
-  const keep = group === undefined ? undefined : endedGroupKeeps(group);
-  if (keep === undefined) return;
-  const late = agentTabInfo().filter((t) => !t.orphaned && t.group === group);
-  if (late.length === 0) return;
-  void releaseEntries(late, keep).catch(() => undefined);
+/** Release what sessions that have ended still got hold of: the tab a `navigate`
+ * was opening when its session disconnected, a page one of its tabs opened
+ * meanwhile. Called where such a tab can appear, and on every ack for what a
+ * pause left over. Never throws. */
+export function releaseLateTabs(): void {
+  for (const keep of [true, false]) {
+    const late = agentTabInfo().filter(
+      (t) => !t.orphaned && t.group !== undefined && endedGroupKeeps(t.group) === keep,
+    );
+    if (late.length > 0) void releaseEntries(late, keep).catch(() => undefined);
+  }
 }
 
 export const releaseTabs: Tool = async (args) => {
@@ -244,6 +249,11 @@ export const releaseTabs: Tool = async (args) => {
     entries = agentTabInfo()
       .filter((t) => !t.orphaned && (t.group === args.group || named.get(t.tabId) === t.epoch))
       .map(({ tabId, epoch }) => ({ tabId, epoch }));
+  }
+  if (!keep && typeof args.group === 'string' && args.group) {
+    // What the person wants NOW holds for tabs that turn up later as well.
+    keep = (await getSettings()).keepAgentTabsOnDisconnect;
+    endGroup(args.group, keep);
   }
   // `keep`: the disconnecting client asked for its tabs to be left open (the
   // one-shot `exec` client). It can only make this release MORE conservative.

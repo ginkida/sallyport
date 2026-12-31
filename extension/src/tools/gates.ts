@@ -1,6 +1,6 @@
 import { matchAllowlist } from '../allowlist.js';
 import { getAllowlist, type AllowEntry } from '../storage.js';
-import { budgetLeft } from './budget.js';
+import { budgetLeft, NAVIGATION_WAIT_MS } from './budget.js';
 import { BridgeError } from './errors.js';
 import { getTabOrGone } from './tab-resolve.js';
 
@@ -93,9 +93,6 @@ export async function stillAllowed(
   return { url: tab.url, moving: !!tab.pendingUrl };
 }
 
-/** How long a gate waits for a navigation already under way to commit or give
- * up before it refuses (`page_navigating`), and how often it looks. */
-export const NAVIGATION_WAIT_MS = 10_000;
 const NAVIGATION_POLL_MS = 50;
 
 /** The tab once no navigation is pending on it.

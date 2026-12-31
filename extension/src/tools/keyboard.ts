@@ -232,7 +232,11 @@ async function dispatchSegment(
       windowsVirtualKeyCode: mods[i].vkc,
     });
   }
-  if (!inTime) ensureTimeLeft(startedAt, `"${seg}" was not pressed`);
+  if (!inTime)
+    ensureTimeLeft(
+      startedAt,
+      'a modifier was pressed and let go of, the key itself was not pressed',
+    );
   return reached;
 }
 
