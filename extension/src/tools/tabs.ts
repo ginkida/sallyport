@@ -6,9 +6,9 @@ export { getTabOrGone, resolveTab } from './tab-resolve.js';
 import { matchAllowlist } from '../allowlist.js';
 import { getAllowlist } from '../storage.js';
 import { clearArmedDialog } from './dialog-capture.js';
-import { ensureAllowed, hostnameOf } from './gates.js';
+import { ensureAllowed, ensureTimeLeft, hostnameOf } from './gates.js';
 import { parseObserve, runObserve } from './observe.js';
-import { loadTimeoutMs, raceDeadline } from './budget.js';
+import { budgetLeft, loadTimeoutMs, raceDeadline } from './budget.js';
 import {
   attachBounded,
   canMatchWhileLoading,
@@ -53,10 +53,16 @@ import type { Tool, ToolContext, ToolResult } from './types.js';
  * Broker mode reaps first (`maxAgentTabs`): this is the ONE path that grows the
  * agent-tab population, so it is where the bound belongs. Standalone creates no
  * owned tabs at all, so there is nothing there to reap. */
-async function openTab(url: string, group?: string): Promise<chrome.tabs.Tab> {
+async function openTab(
+  url: string,
+  group: string | undefined,
+  startedAt: number | undefined,
+): Promise<chrome.tabs.Tab> {
   if (!isBrokerMode()) return chrome.tabs.create({ url, active: true });
   await reapAgentTabs(group);
-  return createAgentTab(url, group);
+  // Closing tabs and waiting for another session's window can take a while, and
+  // a tab opened for a caller who has gone is one its own agent cannot name.
+  return createAgentTab(url, group, () => ensureTimeLeft(startedAt, 'no tab was opened'));
 }
 
 /** `attach()`, but a failure (most commonly `attach_debugger_conflict` — the
@@ -296,7 +302,7 @@ async function navigateTab(
   const earlySpec = canMatchWhileLoading(waitSpec) ? waitSpec : null;
   let leaving: string | null = null;
   if (createOwn) {
-    tab = await openTab(url, ctx?.group);
+    tab = await openTab(url, ctx?.group, ctx?.startedAt);
     created = true;
     // Attach right away so any capture opted into (console/network/dialog)
     // is live for the page's OWN load, not just from the next tool call —
@@ -314,7 +320,7 @@ async function navigateTab(
     if (current.startsWith('chrome://') || current.startsWith('edge://')) {
       // Browser-internal page: can't navigate it in place, and there is no
       // user content to lose — open the target in a fresh tab instead.
-      tab = await openTab(url, ctx?.group);
+      tab = await openTab(url, ctx?.group, ctx?.startedAt);
       created = true;
       await bestEffortAttach(tab.id!, ctx?.startedAt);
     } else {
@@ -348,6 +354,7 @@ async function navigateTab(
       // cancels one still pending from an earlier call).
       if (earlySpec) leaving = await leavingLoaderId(tab.id!, ctx?.startedAt);
       try {
+        ensureTimeLeft(ctx?.startedAt, 'the tab was not navigated');
         await chrome.tabs.update(tab.id!, { url });
       } catch (e) {
         await rearmIfSameDocument(tab.id!, disarmed);
@@ -472,7 +479,7 @@ async function navigateTab(
   };
 }
 
-export const closeTab: Tool = async (args) => {
+export const closeTab: Tool = async (args, ctx) => {
   const tabId = typeof args.tabId === 'number' ? args.tabId : null;
   if (tabId === null) {
     throw new BridgeError('bad_args', 'close_tab: tabId required');
@@ -499,7 +506,10 @@ export const closeTab: Tool = async (args) => {
   // Not a tab the human engaged with, nor any non-agent tab — there the
   // prompt may be guarding something a person typed (quiet-leave.ts).
   const pending = ownAgentTab ? pendingAdoptions(tabId) : undefined;
-  await closeAgentTab(tabId);
+  const late = (): boolean => budgetLeft(ctx?.startedAt, Date.now()) <= 0;
+  if ((await closeAgentTab(tabId, { late })) === 'kept') {
+    ensureTimeLeft(ctx?.startedAt, 'the tab was not closed');
+  }
   const openedTabs = takeAdoptedTabs(tabId, pending);
   return {
     tabId,
@@ -532,6 +542,7 @@ export const reload: Tool = async (args, ctx) => {
   const leaving = earlySpec ? await leavingLoaderId(tab.id!, ctx?.startedAt) : null;
   let match: LoadMatch | null = null;
   try {
+    ensureTimeLeft(ctx?.startedAt, 'the tab was not reloaded');
     await chrome.tabs.reload(tab.id!, { bypassCache });
     match = await waitForLoadOrMatch(
       tab.id!,

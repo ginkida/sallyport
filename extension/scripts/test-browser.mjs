@@ -142,6 +142,16 @@ const server = createServer((req, res) => {
           '<script>document.addEventListener("keydown", () => { document.title = "typed"; });</script>',
       );
     }, 1500);
+  } else if (req.url?.startsWith('/wideframed')) {
+    // Wider than a phone, so a mobile viewport shows it zoomed out.
+    const port = server.address().port;
+    res.writeHead(200, { 'Content-Type': 'text/html' });
+    res.end(
+      '<!doctype html><title>Wide</title><meta name="viewport" content="width=device-width">' +
+        '<body style="margin:0;width:1400px;height:3000px">' +
+        '<iframe style="position:absolute;left:100px;top:100px;width:300px;height:200px;border:0"' +
+        ` src="http://localhost:${port}/counter"></iframe>`,
+    );
   } else if (req.url?.startsWith('/framed')) {
     // Scrolled, with the frame of another site (another process) away from the
     // origin: the hit test works in document coordinates, input does not.
@@ -1422,17 +1432,35 @@ try {
     value(await callTool('mouse_click', { x: 50, y: 50, tabId })); // beside it
     await new Promise((r) => setTimeout(r, 300));
     assert.equal(frameClicks, 0, 'a click reached a frame off the allowlist');
+    // The same where the page is shown at another scale and pixel ratio.
+    value(await callTool('navigate', { url: fixtureUrl + '/wideframed', tabId }));
+    value(await callTool('set_viewport', { preset: 'mobile', tabId }));
+    await new Promise((r) => setTimeout(r, 800));
+    const zoomedOut = await callTool('mouse_click', { x: 150, y: 130, tabId });
+    assert.equal(zoomedOut.isError, true, JSON.stringify(zoomedOut));
+    assert.match(zoomedOut.content[0].text, /domain_not_allowed.*localhost/s);
+    assert.equal(frameClicks, 0, 'a click reached a frame off the allowlist on a mobile page');
     await popupEval(
       `chrome.storage.local.set({sallyport_allowlist:[` +
         `{pattern:${JSON.stringify(fixtureUrl + '/*')},allowEvaluate:false,addedAt:Date.now()},` +
         `{pattern:${JSON.stringify(bUrl + '/*')},allowEvaluate:false,addedAt:Date.now()}]})`,
     );
+    value(await callTool('mouse_click', { x: 150, y: 130, tabId }));
+    await until(() => frameClicks === 1, 'the click in an allowlisted frame of a mobile page');
+    value(await callTool('set_viewport', { reset: true, tabId }));
+    frameClicks = 0;
+    const clicksNamed = async () =>
+      (await auditRows()).filter(
+        (row) => row.tool === 'mouse_click' && row.ok && row.url === bUrl + '/counter',
+      ).length;
+    const namedBefore = await clicksNamed();
+    value(await callTool('navigate', { url: fixtureUrl + '/framed', tabId }));
+    await new Promise((r) => setTimeout(r, 800));
     value(await callTool('mouse_click', { x: 200, y: 200, tabId }));
     await until(() => frameClicks === 1, 'the click in an allowlisted frame');
-    assert.ok(
-      (await auditRows()).some(
-        (row) => row.tool === 'mouse_click' && row.ok && row.url === bUrl + '/counter',
-      ),
+    assert.equal(
+      await clicksNamed(),
+      namedBefore + 1,
       'the audit row names the page, not the frame that was clicked',
     );
     // Focus is in that frame now, where the password gate cannot look.

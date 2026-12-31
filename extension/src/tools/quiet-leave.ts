@@ -203,16 +203,23 @@ export type CloseOutcome = 'quiet' | 'removed' | 'kept';
  * `kept` under `quietOnly`). */
 export async function closeAgentTab(
   tabId: number,
-  opts: { quietOnly?: boolean; targets?: PageTargets; unless?: () => boolean } = {},
+  opts: {
+    quietOnly?: boolean;
+    targets?: PageTargets;
+    /** The tab is no longer the one meant: hands off, its debugger included. */
+    unless?: () => boolean;
+    /** Too late to close it (still the same tab). */
+    late?: () => boolean;
+  } = {},
 ): Promise<CloseOutcome> {
   if (
     mayCloseQuietly(tabId) &&
     !(await inFrontOfHuman(tabId)) &&
-    (await tryQuietClose(tabId, opts.targets, opts.unless))
+    (await tryQuietClose(tabId, opts.targets, opts.unless, opts.late))
   ) {
     return 'quiet';
   }
-  if (opts.quietOnly || opts.unless?.()) return 'kept';
+  if (opts.quietOnly || opts.unless?.() || opts.late?.()) return 'kept';
   await chrome.tabs.remove(tabId);
   return 'removed';
 }
@@ -235,6 +242,7 @@ async function tryQuietClose(
   tabId: number,
   targets?: PageTargets,
   unless?: () => boolean,
+  late?: () => boolean,
 ): Promise<boolean> {
   const targetId = targets?.get(tabId) ?? (await pageTargets()).get(tabId);
   if (targetId === undefined || unless?.()) return false;
@@ -250,10 +258,12 @@ async function tryQuietClose(
   let watch: ReturnType<typeof watchRemoval> | undefined;
   try {
     // Asked again at the last moment: every step up to here awaited the
-    // browser, and the human may have clicked into the tab meanwhile. From
-    // here to the command there is no await left.
+    // browser, and the human may have clicked into the tab meanwhile (its mark
+    // can come later than the focus: see `inFrontOfHuman`). From here to the
+    // command there is no await left.
+    const inFront = await inFrontOfHuman(tabId);
     if (unless?.()) return false;
-    if (!mayCloseQuietly(tabId)) throw new Error('engaged meanwhile');
+    if (inFront || late?.() || !mayCloseQuietly(tabId)) throw new Error('engaged meanwhile');
     watch = watchRemoval(tabId);
     let accepted: boolean;
     try {
@@ -515,7 +525,7 @@ export async function disarmBeforeUnload(
   const ms = Math.min(DISARM_DEADLINE_MS, budgetLeft(startedAt, Date.now()));
   if (ms <= 0) return null;
   const token: DisarmToken = { abandoned: false, sent: null };
-  await cancelPendingNavigation(tabId);
+  await cancelPendingNavigation(tabId, startedAt);
   try {
     return await raceDeadline(
       disarmInner(tabId, token, startedAt),
@@ -536,11 +546,13 @@ export async function disarmBeforeUnload(
  * browser and cancels that navigation, releasing the held commands. Only when
  * one is pending (`pendingUrl`): on a committed page it would needlessly stop
  * subresource loads. The agent is about to navigate this tab anyway, so the
- * pending navigation was going to be replaced regardless. Best-effort. */
-export async function cancelPendingNavigation(tabId: number): Promise<boolean> {
+ * pending navigation was going to be replaced regardless. Best-effort, and not
+ * at all when the call may run out before it can issue the replacement. */
+export async function cancelPendingNavigation(tabId: number, startedAt?: number): Promise<boolean> {
   try {
     const tab = await chrome.tabs.get(tabId);
     if (!tab.pendingUrl) return false;
+    if (budgetLeft(startedAt, Date.now()) <= 2 * DISARM_DEADLINE_MS) return false;
     await raceDeadline(cdp(tabId, 'Page.stopLoading'), DISARM_DEADLINE_MS, () => new Error('stop'));
     return true;
   } catch {

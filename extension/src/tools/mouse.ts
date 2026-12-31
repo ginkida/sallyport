@@ -10,7 +10,13 @@ import { parseObserve, runObserve } from './observe.js';
 import { mintLoaderId, resolveSelectorOrRef } from './resolve.js';
 import { BridgeError } from './errors.js';
 import { ensurePointAllowed } from './frame-gate.js';
-import { awaitSettledTab, ensureAllowed, ensureDocumentAllowed, stillAllowed } from './gates.js';
+import {
+  awaitSettledTab,
+  ensureAllowed,
+  ensureDocumentAllowed,
+  ensureTimeLeft,
+  stillAllowed,
+} from './gates.js';
 import { parseWaitFor, runEmbeddedWait } from './poll.js';
 import { newRef } from './refs.js';
 import { resolveTab } from './tabs.js';
@@ -55,7 +61,7 @@ async function dispatchClick(
   button: string,
   clickCount: number,
   startedAt: number | undefined,
-): Promise<string> {
+): Promise<{ frameUrl: string; clicksSent: number }> {
   const bit = BUTTON_BITS[button];
   await ensurePointAllowed(tabId, x, y, 'mouse_click', startedAt);
   // Hover first: pointermove/mouseover set the hover state many UIs require
@@ -69,15 +75,30 @@ async function dispatchClick(
     pointerType: 'mouse',
   });
   await sleep(HOVER_SETTLE_MS);
+  const page = clickCount > 1 ? await mintLoaderId(tabId, startedAt) : null;
   // Asked again: the hover may have put another frame under the pointer.
   let frameUrl = await ensurePointAllowed(tabId, x, y, 'mouse_click', startedAt);
   for (let i = 1; i <= clickCount; i++) {
     if (i > 1) {
-      // The click before may have changed the page or started a navigation. A
-      // question about the point would then be held until the next page is
-      // there; the press is not — it still reaches the page being left.
-      const { moving } = await stillAllowed(tabId);
-      if (!moving) frameUrl = await ensurePointAllowed(tabId, x, y, 'mouse_click', startedAt);
+      // The click before may have started a navigation. Under one, nobody can
+      // say which frame is at the point now (the question is held until the next
+      // page is there), yet a press would still reach the page being left; and
+      // one that is over already has put another page under the pointer. Either
+      // way the rest of the series was not meant for what is there.
+      const left = { frameUrl, clicksSent: i - 1 };
+      try {
+        if ((await stillAllowed(tabId)).moving) return left;
+        frameUrl = await ensurePointAllowed(tabId, x, y, 'mouse_click', startedAt);
+        if (page === null || (await mintLoaderId(tabId, startedAt)) !== page) return left;
+        ensureTimeLeft(startedAt);
+      } catch (e) {
+        if (!(e instanceof BridgeError)) throw e;
+        throw new BridgeError(
+          e.code,
+          `${e.message} — stopped at click ${i} of ${clickCount}: the ${i - 1} before it WERE ` +
+            'sent, so do not repeat the whole series',
+        );
+      }
     }
     await cdp(tabId, 'Input.dispatchMouseEvent', {
       type: 'mousePressed',
@@ -100,7 +121,17 @@ async function dispatchClick(
     });
     if (i < clickCount) await sleep(BETWEEN_CLICKS_MS);
   }
-  return frameUrl;
+  return { frameUrl, clicksSent: clickCount };
+}
+
+/** Said only when a series was cut short: the click before had started a
+ * navigation. */
+function unsentClicks(sent: number, asked: number): { clicksSent?: number; note?: string } {
+  if (sent === asked) return {};
+  return {
+    clicksSent: sent,
+    note: `the page navigated after click ${sent}, so the other ${asked - sent} were not sent`,
+  };
 }
 
 /** The hover preamble alone: a single `mouseMoved` with no button pressed —
@@ -406,7 +437,14 @@ export const mouseClick: Tool = async (args, ctx) => {
     const { x, y } = target;
     const url = await ensureDocumentAllowed(tab.id!, ctx?.startedAt);
     const info = await validateViewportPoint(tab.id!, x, y, 'mouse_click');
-    const frameUrl = await dispatchClick(tab.id!, x, y, button, clickCount, ctx?.startedAt);
+    const { frameUrl, clicksSent } = await dispatchClick(
+      tab.id!,
+      x,
+      y,
+      button,
+      clickCount,
+      ctx?.startedAt,
+    );
     const coordWait = waitSpec
       ? await runEmbeddedWait(tab.id!, waitSpec, ctx?.startedAt, !!observeSpec)
       : null;
@@ -423,6 +461,7 @@ export const mouseClick: Tool = async (args, ctx) => {
         y,
         button,
         clickCount,
+        ...unsentClicks(clicksSent, clickCount),
         ...(info?.hitTarget ? { hitTarget: info.hitTarget } : {}),
         ...(coordWait ? { wait: coordWait } : {}),
         ...(coordObserved ? { observed: coordObserved } : {}),
@@ -450,7 +489,7 @@ export const mouseClick: Tool = async (args, ctx) => {
     throw new BridgeError('not_visible', offViewportMessage('mouse_click', point));
   }
 
-  const frameUrl = await dispatchClick(
+  const { frameUrl, clicksSent } = await dispatchClick(
     tab.id!,
     point.x,
     point.y,
@@ -479,6 +518,7 @@ export const mouseClick: Tool = async (args, ctx) => {
       y: point.y,
       button,
       clickCount,
+      ...unsentClicks(clicksSent, clickCount),
       ...(wait ? { wait } : {}),
       ...(observed ? { observed } : {}),
       // Diagnostic, not a gate: the click is dispatched either way (the

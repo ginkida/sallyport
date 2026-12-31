@@ -3,9 +3,9 @@ import { attach, CALL_GROUP, cdp, getEmulatedDsf } from './cdp.js';
 import { computeClip, pixelScale, type PixelScale, type Region } from './clip.js';
 import { captureDocument } from './document-gate.js';
 import { BridgeError } from './errors.js';
-import { ensureAllowed } from './gates.js';
+import { awaitSettledTab, ensureAllowed, ensureDocumentAllowed } from './gates.js';
 import { assertBringToFrontAllowed } from './ownership.js';
-import { resolveTab } from './tabs.js';
+import { getTabOrGone, resolveTab } from './tabs.js';
 import type { Tool } from './types.js';
 
 function parseRegion(raw: unknown): Region | null {
@@ -212,13 +212,16 @@ export const screenshot: Tool = async (args, ctx) => {
   assertBringToFrontAllowed(bringToFront);
   const tab = await resolveTab(args);
   await ensureAllowed(tab.url);
+  await awaitSettledTab(tab, ctx?.startedAt);
   await attach(tab.id!);
+  await ensureDocumentAllowed(tab.id!, ctx?.startedAt);
   if (bringToFront) {
     // Explicit opt-in, standalone only: this really does foreground the tab
     // and its window.
     await cdp(tab.id!, 'Page.bringToFront');
   } else {
-    await activateWithinAgentWindow(tab);
+    // Read again: it may have been moved into the human's window meanwhile.
+    await activateWithinAgentWindow(await getTabOrGone(tab.id!));
   }
   const format = args.format === 'jpeg' ? 'jpeg' : 'png';
   const params: Record<string, unknown> = { format };

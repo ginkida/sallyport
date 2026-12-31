@@ -134,6 +134,29 @@ export function markOrphanedTab(tabId: number): boolean {
   return true;
 }
 
+/** Connections that are over, by group, with whether their tabs are to be kept.
+ * A call of one can still be running, and a tab it opens (or a page of its
+ * opens) after the release has looked would belong to nobody. A group is random
+ * and never used again, so remembering one can never hit a live session. The
+ * bound only has to outlast the calls in flight. */
+const endedGroups = new Map<string, boolean>();
+const MAX_ENDED_GROUPS = 256;
+
+export function endGroup(group: string, keep: boolean): void {
+  // Once kept, always kept: a repeat can only be more careful.
+  const kept = keep || endedGroups.get(group) === true;
+  endedGroups.delete(group);
+  endedGroups.set(group, kept);
+  if (endedGroups.size > MAX_ENDED_GROUPS) {
+    endedGroups.delete(endedGroups.keys().next().value!);
+  }
+}
+
+/** Whether to keep the tabs of this ended group; undefined = it has not ended. */
+export function endedGroupKeeps(group: string): boolean | undefined {
+  return endedGroups.get(group);
+}
+
 /** Has this tab's session ended (`_release_tabs` handed it back)? */
 export function tabIsOrphaned(tabId: number): boolean {
   return epochByTab.get(tabId)?.orphaned === true;
@@ -257,7 +280,11 @@ export function takeAdoptedTabs(
  * condition specifically is safe — it is not an oracle for someone else's tab). */
 export function confirmEpoch(tabId: number, expected: unknown): void {
   if (typeof expected !== 'string') return;
-  if (epochByTab.get(tabId)?.epoch !== expected) {
+  const rec = epochByTab.get(tabId);
+  // The session of the caller may have ended while the call waited for its turn.
+  // The tab is being released then, or was handed back, and must not be driven.
+  const ended = rec?.group !== undefined && endedGroups.has(rec.group);
+  if (rec?.epoch !== expected || rec.orphaned || ended) {
     throw new BridgeError(
       'tab_gone',
       'tab has closed or its id was recycled since it was created — open a fresh tab',
@@ -434,5 +461,6 @@ export function clearAllEpochs(): void {
   adoptedByOpener.clear();
   actionsUnderWay.clear();
   lastAction.clear();
+  endedGroups.clear();
   brokerMode = false;
 }

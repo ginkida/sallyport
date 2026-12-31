@@ -186,7 +186,7 @@ class Bridge:
         # connection, even when labels coincide. The client id stays here.
         self._tab_groups: dict[str, str] = defaultdict(lambda: _secrets.token_hex(16))
         # One release per disconnected session. Keep it here until acknowledged,
-        # including while a retry is on the wire. Cancelling a retry loses nothing.
+        # including while a retry is on the wire: a lost connection loses nothing.
         self._pending_releases: dict[object, dict[str, Any]] = {}
         self._retry_keys: deque[object] = deque()
         self._release_retry: asyncio.Task[None] | None = None
@@ -633,10 +633,6 @@ class Bridge:
                     # Hold a browser permit only across the WS round-trip, not
                     # across the ownership bookkeeping or the post-processor
                     # (which writes files and needs no browser).
-                    if not self._permits.free and self._release_retry is not None:
-                        # A retry may borrow even the last slot, but must give
-                        # it back on demand (including with a pool of one).
-                        self._release_retry.cancel()
                     try:
                         await self._permits.acquire(timeout=self._queue_timeout)
                     except asyncio.TimeoutError as exc:
@@ -801,8 +797,14 @@ class Bridge:
         if self.connected and self._client is not connection:
             self._start_release_retry()
 
-    async def _send_release(self, args: dict[str, Any]) -> bool:
+    async def _send_release(self, args: dict[str, Any], *, retry: bool = False) -> bool:
         try:
+            if retry:
+                # Outside the permit pool: there is only ever one retry in
+                # flight, and so it can neither take a live call's slot nor
+                # have to be called off (the browser would go on with it).
+                await self._call_tool_locked(RELEASE_TABS_TOOL, args)
+                return True
             await self._permits.acquire(timeout=self._queue_timeout)
             try:
                 await self._call_tool_locked(RELEASE_TABS_TOOL, args)
@@ -828,7 +830,7 @@ class Bridge:
         while self._retry_keys:
             key = self._retry_keys.popleft()
             args = self._pending_releases.get(key)
-            if args is not None and await self._send_release(args):
+            if args is not None and await self._send_release(args, retry=True):
                 self._pending_releases.pop(key, None)
 
     def _record_call(

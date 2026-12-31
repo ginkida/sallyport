@@ -1,7 +1,7 @@
 import { attach, cdp } from './cdp.js';
 import { resolveSelectorOrRef } from './resolve.js';
 import { BridgeError } from './errors.js';
-import { awaitSettledTab, ensureAllowed, ensureDocumentAllowed } from './gates.js';
+import { awaitSettledTab, ensureAllowed, ensureDocumentAllowed, ensureTimeLeft } from './gates.js';
 import { resolveTab } from './tabs.js';
 import type { Tool } from './types.js';
 import { validatePath } from './upload-path.js';
@@ -94,6 +94,7 @@ export const upload: Tool = async (args, ctx) => {
     );
   }
 
+  ensureTimeLeft(ctx?.startedAt);
   await cdp(tab.id!, 'DOM.setFileInputFiles', { objectId, files: paths });
 
   // Read the element back. Synchronous, like fill's and select_option's

@@ -7,6 +7,7 @@
 
 import { appendAudit, getSettings, redactAuditArgs, type AuditEntry } from './storage.js';
 import { BridgeError } from './tools/errors.js';
+import { ensureTimeLeft } from './tools/gates.js';
 import {
   beginAction,
   CLIENT_GROUP_ARG,
@@ -19,7 +20,7 @@ import {
   touchTab,
 } from './tools/ownership.js';
 import { persistEpochs } from './tools/ownership-store.js';
-import { releaseTabs } from './tools/release.js';
+import { releaseLateTabs, releaseTabs } from './tools/release.js';
 import { loadRefMarks, persistRefMarks } from './tools/ref-store.js';
 import { evaluate } from './tools/evaluate.js';
 import { consoleTail } from './tools/console.js';
@@ -170,7 +171,17 @@ export async function runTool(name: string, args: Record<string, unknown>): Prom
     await loadRefMarks();
     const result = await onTab(
       typeof callArgs.tabId === 'number' ? callArgs.tabId : undefined,
-      () => tool(callArgs, { client, group, startedAt, dialogVersion }),
+      () => {
+        // A call that waited out its budget behind a stuck one has been given up
+        // on: closing or navigating a tab now would surprise whoever moved on.
+        // The daemon's own housekeeping has no caller to surprise.
+        if (tools[name]) ensureTimeLeft(startedAt);
+        // Again: the tab may have changed hands while the call waited.
+        if (expectedEpoch !== undefined && typeof callArgs.tabId === 'number') {
+          confirmEpoch(callArgs.tabId, expectedEpoch);
+        }
+        return tool(callArgs, { client, group, startedAt, dialogVersion });
+      },
     );
     audit.ok = true;
     if (result.tabId !== undefined) {
@@ -242,5 +253,7 @@ export async function runTool(name: string, args: Record<string, unknown>): Prom
     if (actsOn !== undefined) endAction(actsOn);
     if (used !== undefined && touchTab(used)) orderChanged = true;
     if (orderChanged) await persistEpochs();
+    // The session may have ended while this call was opening a tab for it.
+    releaseLateTabs(group);
   }
 }

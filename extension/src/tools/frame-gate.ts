@@ -105,8 +105,14 @@ export function focusIsOnPageItself(
 /** How deep out-of-process frames are followed. */
 const MAX_FRAME_DEPTH = 5;
 
-type Viewport = { pageX: number; pageY: number; scale?: number };
+type Viewport = { pageX: number; pageY: number; clientWidth?: number };
+type LayoutMetrics = {
+  cssVisualViewport?: Viewport;
+  cssLayoutViewport?: Viewport;
+  layoutViewport?: Viewport;
+};
 type Quad = [number, number, number, number, number, number, number, number];
+type Box = { content: Quad; border: Quad; width: number; height: number };
 
 /** Gate the document under a viewport point — call it right before the event is
  * dispatched there. Returns the url of that document.
@@ -174,39 +180,78 @@ async function gatePoint(
 ): Promise<string> {
   let send = <T>(method: string, params?: Record<string, unknown>): Promise<T> =>
     cdp<T>(tabId, method, params);
+  let pageRatio = 1;
+  let outerRatio = 1;
   for (let depth = 0; depth < MAX_FRAME_DEPTH; depth++) {
-    const metrics = await send<{ cssVisualViewport?: Viewport; cssLayoutViewport?: Viewport }>(
-      'Page.getLayoutMetrics',
-    );
+    const metrics = await send<LayoutMetrics>('Page.getLayoutMetrics');
     // A frame has no visual viewport of its own: Chrome reports the page's.
     const view =
       depth === 0
         ? (metrics.cssVisualViewport ?? metrics.cssLayoutViewport)
         : metrics.cssLayoutViewport;
     if (!view) throw unknownFrameError(tool);
-    // Document coordinates, unlike the viewport ones `Input.*` takes.
-    const hit = await send<{ backendNodeId?: number; frameId?: string }>('DOM.getNodeForLocation', {
-      x: Math.floor(view.pageX + x / (view.scale || 1)),
-      y: Math.floor(view.pageY + y / (view.scale || 1)),
-    });
+    // An emulated device pixel ratio reaches a frame of another process as a
+    // zoom: it lays out in CSS px of its own, that many times larger than those
+    // of the document around it. Zoom proper is in both ratios and cancels out.
+    const ratio = cssPxRatio(metrics);
+    if (depth === 0) pageRatio = ratio;
+    else {
+      x *= ratio / outerRatio;
+      y *= ratio / outerRatio;
+    }
+    outerRatio = ratio;
+    // Document coordinates, unlike the viewport ones `Input.*` takes. Not
+    // divided by the visual viewport's scale: `x`/`y` are CSS px of the page at
+    // any scale, and dividing asked about another point than the one clicked.
+    const hitAt = (unit: number): Promise<{ backendNodeId?: number; frameId?: string }> =>
+      send('DOM.getNodeForLocation', {
+        // 80 comes out of the conversion, and of a scaled box, as 79.99998.
+        x: Math.floor(view.pageX + x / unit + 1e-3),
+        y: Math.floor(view.pageY + y / unit + 1e-3),
+      });
+    const hit = await hitAt(1);
     const { frameTree } = await send<{ frameTree?: FrameTreeNode }>('Page.getFrameTree');
     if (!frameTree || typeof hit.frameId !== 'string') throw unknownFrameError(tool);
-    const url = await ensureFrameAllowed(frameTree, hit.frameId, tool);
+    let url = await ensureFrameAllowed(frameTree, hit.frameId, tool);
 
     const node = { backendNodeId: hit.backendNodeId };
-    const { node: owner } = await send<{ node?: { nodeName?: string; frameId?: string } }>(
-      'DOM.describeNode',
-      node,
-    );
-    if (!owner || !FRAME_OWNER_TAGS.has(String(owner.nodeName ?? '').toUpperCase())) return url;
-    const inner = owner.frameId;
-    // No frame behind it (an <object> image, an empty <embed>), or one of this
-    // process, which the hit test would have entered: its border was hit.
-    if (typeof inner !== 'string' || inTree(frameTree, inner)) return url;
+    // The frame of another process behind a node. None behind an <object> image
+    // or an empty <embed>; one of this process the hit test would have entered,
+    // so its border was hit.
+    const remoteFrame = async (backendNodeId?: number): Promise<string | null> => {
+      const { node: owner } = await send<{ node?: { nodeName?: string; frameId?: string } }>(
+        'DOM.describeNode',
+        { backendNodeId },
+      );
+      if (!FRAME_OWNER_TAGS.has(String(owner?.nodeName ?? '').toUpperCase())) return null;
+      const id = owner?.frameId;
+      return typeof id === 'string' && !inTree(frameTree, id) ? id : null;
+    };
+    const inner = await remoteFrame(hit.backendNodeId);
+    if (ratio !== pageRatio) {
+      // Chrome picks the PROCESS by the point above, but hands the event over
+      // unconverted, and the frame then looks for the element at the raw number
+      // (measured, Chrome 161). Both have to be allowed; two different frames of
+      // other processes, and nobody can say which of them it is.
+      const raw = await hitAt(ratio / pageRatio).catch(() => null);
+      const at = raw?.frameId ?? frameTree.frame?.id;
+      if (typeof at !== 'string') throw unknownFrameError(tool);
+      url = await ensureFrameAllowed(frameTree, at, tool);
+      const other = raw && (await remoteFrame(raw.backendNodeId));
+      if (other && other !== inner) {
+        const { model } = await send<{ model: Box }>('DOM.getBoxModel', {
+          backendNodeId: raw.backendNodeId,
+        });
+        // On its border the event stays with this process.
+        const [rx, ry] = [(x * pageRatio) / ratio, (y * pageRatio) / ratio];
+        const [left, top, right, , , bottom] = model.border;
+        const onIt = rx >= left && rx < right && ry >= top && ry < bottom;
+        if (!onIt || pointInside(model, rx, ry) !== 'border') throw unknownFrameError(tool);
+      }
+    }
+    if (inner === null) return url;
 
-    const { model } = await send<{
-      model: { content: Quad; border: Quad; width: number; height: number };
-    }>('DOM.getBoxModel', node);
+    const { model } = await send<{ model: Box }>('DOM.getBoxModel', node);
     const local = pointInside(model, x, y);
     if (local === null) throw unknownFrameError(tool);
     if (local === 'border') return url;
@@ -230,6 +275,12 @@ async function gatePoint(
   throw unknownFrameError(tool);
 }
 
+/** CSS px of a target per px of its layout viewport. */
+function cssPxRatio({ cssLayoutViewport, layoutViewport }: LayoutMetrics): number {
+  const ratio = (cssLayoutViewport?.clientWidth ?? 0) / (layoutViewport?.clientWidth ?? 0);
+  return Number.isFinite(ratio) && ratio > 0 ? ratio : 1;
+}
+
 function inTree(tree: FrameTreeNode, id: string): boolean {
   return tree.frame?.id === id || (tree.childFrames ?? []).some((child) => inTree(child, id));
 }
@@ -238,7 +289,7 @@ function inTree(tree: FrameTreeNode, id: string): boolean {
  * element but outside the framed document; null = the element is rotated or
  * skewed, so the point cannot be mapped. Pure. */
 export function pointInside(
-  box: { content: Quad; border: Quad; width: number; height: number },
+  box: Box,
   x: number,
   y: number,
 ): { x: number; y: number } | 'border' | null {

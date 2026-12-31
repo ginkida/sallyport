@@ -18,7 +18,7 @@ import {
 } from './storage.js';
 import { badgeFromStatus } from './badge.js';
 import { extractHostname } from './format.js';
-import { adoptOpenedTab, dropEpoch, setBrokerMode } from './tools/ownership.js';
+import { adoptOpenedTab, agentTabRecord, dropEpoch, setBrokerMode } from './tools/ownership.js';
 import { loadEpochs, persistEpochs, reconcileWithLiveTabs } from './tools/ownership-store.js';
 import { forgetAgentWindow } from './tools/agent-window.js';
 import { installHumanInterestListeners } from './human-interest.js';
@@ -30,7 +30,7 @@ import {
   createDisconnectRelease,
   type DisconnectRelease,
 } from './disconnect-release.js';
-import { releaseStrandedTabs } from './tools/release.js';
+import { releaseLateTabs, releaseStrandedTabs } from './tools/release.js';
 import { installCaptureSettingsListener } from './tools/capture-settings.js';
 import { setDialogCaptureAllowed } from './tools/dialog-capture.js';
 
@@ -238,7 +238,9 @@ chrome.windows.onRemoved.addListener((windowId) => void forgetAgentWindow(window
 chrome.tabs.onCreated.addListener((tab) => {
   if (tab.id === undefined) return;
   const url = tab.pendingUrl || tab.url;
-  if (adoptOpenedTab(tab.id, tab.openerTabId, url)) void persistEpochs();
+  if (!adoptOpenedTab(tab.id, tab.openerTabId, url)) return;
+  void persistEpochs();
+  releaseLateTabs(agentTabRecord(tab.id)?.group);
 });
 
 // "The human looked at this one" — the reaper's stop sign and what keeps an

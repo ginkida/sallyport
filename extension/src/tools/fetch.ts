@@ -195,7 +195,8 @@ export const fetchInPage: Tool = async (args, ctx) => {
       new BridgeError(
         'fetch_timeout',
         'fetch_in_page: the response did not finish in time (a stream, a long-poll, or a ' +
-          'stalled server) — the tab is free again; fetch a finite resource instead',
+          'stalled server) — the tab is free again; the request may have reached the server, ' +
+          'so check before you repeat one that changes anything',
       ),
   });
   if (out.exceptionDetails) {
@@ -206,7 +207,8 @@ export const fetchInPage: Tool = async (args, ctx) => {
       throw new BridgeError(
         'fetch_timeout',
         'fetch_in_page: the response did not finish in time (a stream, a long-poll, or a ' +
-          `stalled server) — fetch a finite resource instead (${msg.split('\n')[0].slice(0, 200)})`,
+          'stalled server) — the request may have reached the server, so check before you repeat ' +
+          `one that changes anything; otherwise fetch a finite resource (${msg.split('\n')[0].slice(0, 200)})`,
       );
     }
     throw new BridgeError('fetch_failed', `fetch_in_page: ${msg}`);

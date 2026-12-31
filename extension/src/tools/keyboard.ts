@@ -1,4 +1,4 @@
-import { boundedProbe } from './budget.js';
+import { boundedProbe, budgetLeft } from './budget.js';
 import { attach, cdp, cdpSession, releaseChildAx } from './cdp.js';
 import { BridgeError } from './errors.js';
 import {
@@ -15,6 +15,7 @@ import {
   ensureAllowed,
   ensureDocumentAllowed,
   ensureStillAllowed,
+  ensureTimeLeft,
 } from './gates.js';
 import { parseObserve, runObserve } from './observe.js';
 import { parseWaitFor, runEmbeddedWait } from './poll.js';
@@ -167,6 +168,7 @@ async function dispatchSegment(
   // navigated the tab. AFTER the probe: a navigation holds that one back, so
   // it may have been answered by the page the tab arrived at.
   const page = await ensureStillAllowed(tabId);
+  ensureTimeLeft(startedAt);
   const reached = reprobe ? (framed ?? page ?? '') : '';
   const parts = seg
     .split('+')
@@ -199,22 +201,27 @@ async function dispatchSegment(
       windowsVirtualKeyCode: m.vkc,
     });
   }
+  // A page that took its time over the modifiers may have used the call up: then
+  // they are let go of again, and the key itself is not pressed.
+  const inTime = budgetLeft(startedAt, Date.now()) > 0;
   const onlyShift = (modBits & ~MODIFIERS.shift.bit) === 0 && shifted.text !== undefined;
-  await cdp(tabId, 'Input.dispatchKeyEvent', {
-    type: 'keyDown',
-    modifiers: modBits,
-    key: shifted.key,
-    code: shifted.code,
-    windowsVirtualKeyCode: shifted.vkc,
-    ...(onlyShift ? { text: shifted.text } : {}),
-  });
-  await cdp(tabId, 'Input.dispatchKeyEvent', {
-    type: 'keyUp',
-    modifiers: modBits,
-    key: shifted.key,
-    code: shifted.code,
-    windowsVirtualKeyCode: shifted.vkc,
-  });
+  if (inTime) {
+    await cdp(tabId, 'Input.dispatchKeyEvent', {
+      type: 'keyDown',
+      modifiers: modBits,
+      key: shifted.key,
+      code: shifted.code,
+      windowsVirtualKeyCode: shifted.vkc,
+      ...(onlyShift ? { text: shifted.text } : {}),
+    });
+    await cdp(tabId, 'Input.dispatchKeyEvent', {
+      type: 'keyUp',
+      modifiers: modBits,
+      key: shifted.key,
+      code: shifted.code,
+      windowsVirtualKeyCode: shifted.vkc,
+    });
+  }
   for (let i = mods.length - 1; i >= 0; i--) {
     cur &= ~mods[i].bit;
     await cdp(tabId, 'Input.dispatchKeyEvent', {
@@ -225,6 +232,7 @@ async function dispatchSegment(
       windowsVirtualKeyCode: mods[i].vkc,
     });
   }
+  if (!inTime) ensureTimeLeft(startedAt, `"${seg}" was not pressed`);
   return reached;
 }
 
@@ -454,6 +462,7 @@ export const keyType: Tool = async (args, ctx) => {
     'key_type',
   );
   const url = await ensureStillAllowed(tab.id!);
+  ensureTimeLeft(ctx?.startedAt);
   await cdp(tab.id!, 'Input.insertText', { text });
   const wait = waitSpec
     ? await runEmbeddedWait(tab.id!, waitSpec, ctx?.startedAt, !!observeSpec)

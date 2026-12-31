@@ -166,7 +166,8 @@ the previous daemon's ownership registry died with it, so no session can name
 those tabs again. That switch is browser-global — the extension is identity-blind, so it cannot
 distinguish an ephemeral agent from an interactive one. A stale release for a
 recycled tab ID cannot close, detach, unmute or mark the new owner's tab as
-orphaned.
+orphaned. A release takes its turn behind a call still running on the tab (at most
+the call's own time budget), and no later call of that session is let onto it.
 
 **Honest framing — what broker mode is and isn't.** It is a **software partition**
 of one shared browser profile, bounded by the allowlist + ownership + secret-gated
@@ -208,6 +209,15 @@ arrive. The address and the frame are checked immediately before each click and
 key, one browser round-trip earlier; a page or frame that swaps itself in that
 instant gets the event. Reads have no such gap, because they are checked after
 as well.
+
+### Clicks into nested frames under an emulated pixel ratio
+
+With a `deviceScaleFactor` set by `set_viewport`, Chrome picks the process of a
+frame inside another site's frame at one point, but looks for the element there
+at another. `mouse_click` and `hover` ask about both, and refuse when these are
+two frames of other processes. So a click near the edge of such a frame can be
+refused although every site involved is allowed; `set_viewport` with
+`reset: true` helps. Measured in Chrome 161, up to three frames deep.
 
 ### Typing into a frame of another site
 
@@ -412,8 +422,14 @@ any new name needs an explicit `expected` update.
 The daemon records ownership of a created tab from the tool *result*. If a
 `navigate{newTab:true}` runs to completion in the extension but its result never
 reaches the daemon (the session dies mid-call), the tab exists but the registry
-never learns of it — so it is neither owned nor reaped. v1 closes this lazily:
-the extension reconciles `epochByTab` against the live tab set on every
+never learns of it. The release sent on disconnect therefore names the session's
+group as well, a random key per connection that the extension remembers once it
+has ended: it covers every tab minted for that group, also one a running
+`navigate` or a page opens afterwards. A release the extension did not confirm is
+kept in the daemon's memory (the newest 256) and sent again after the next
+handshake. What is left is a daemon that dies with releases pending, which the
+`boot` check described above handles, and an extension worker that
+dies in the middle of a create. The extension also reconciles `epochByTab` against the live tab set on every
 service-worker wake, and a session's tabs return to "unowned" (usable by the
 human) on disconnect. There is **no unsolicited extension→daemon event channel**
 in v1 (adding one would cost a `PROTOCOL_VERSION` bump + vector regeneration), so
@@ -429,8 +445,8 @@ no protocol bump) to stop driving that session's tabs, and the popup's **Agent
 tabs** section lists what every session left open with a one-click sweep — the
 released tabs keep their extension-side ownership epoch precisely so they stay
 visible to it (it grants no access: the daemon has already forgotten them, so no
-client can name them). A tab the registry never learned about still won't appear
-there — that is the residual gap, and it is still just a tab.
+client can name them). Only a tab whose create was cut off before the extension
+recorded it won't appear there, and it is still just a tab.
 
 ### Broker mode: concurrency is capped, and the cap is shared
 

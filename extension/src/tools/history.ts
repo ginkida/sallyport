@@ -31,7 +31,7 @@ import { getAllowlist } from '../storage.js';
 import { cdp } from './cdp.js';
 import { clearArmedDialog } from './dialog-capture.js';
 import { BridgeError } from './errors.js';
-import { ensureAllowed } from './gates.js';
+import { ensureAllowed, ensureTimeLeft } from './gates.js';
 import { getEpoch, isBrokerMode } from './ownership.js';
 import { parseObserve, runObserve } from './observe.js';
 import { disarmBeforeUnload, quietLeaveApproved, rearmIfSameDocument } from './quiet-leave.js';
@@ -186,6 +186,7 @@ export const historyGo: Tool = async (args, ctx) => {
     ? await disarmBeforeUnload(tab.id!, ctx?.startedAt)
     : null;
   try {
+    ensureTimeLeft(ctx?.startedAt, 'the tab did not move');
     await cdp(tab.id!, 'Page.navigateToHistoryEntry', { entryId: target.id });
     await waitForHistoryTransition(tab.id!, beforeUrl);
     await waitForLoad(tab.id!, 'history_go', loadTimeoutMs(ctx?.startedAt, Date.now()));

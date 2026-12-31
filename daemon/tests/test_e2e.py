@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import socket
 from collections.abc import AsyncIterator
 from typing import Any
@@ -379,13 +380,21 @@ async def test_navigation_group_echo_never_reaches_mcp_or_logs(
 ) -> None:
     from sallyport_daemon.mcp_server import ToolExecutionError, _dispatch_call
 
+    caplog.set_level(logging.DEBUG, logger="sallyport")
+    caplog.set_level(logging.DEBUG, logger="sallyport.calls")
     ext = await FakeExtension.connect(harness.url)
     try:
         await ext.handshake()
         nav = asyncio.create_task(_dispatch_call(harness.bridge, "navigate", {}, "A"))
         req = await asyncio.wait_for(ext.recv(), 1)
         group = req.body["args"]["clientGroup"]
-        data = {"tabId": 11, "epoch": "e", "clientGroup": group, "group": group}
+        data = {
+            "tabId": 11,
+            "epoch": "e",
+            "clientGroup": group,
+            "group": group,
+            "openedTabs": [{"tabId": 12, "epoch": "e12", "group": group}],
+        }
         await ext.send("tool_result", {"ok": True, "data": data}, id=req.id)
         assert group not in (await nav)[0].model_dump_json()
 
@@ -397,6 +406,7 @@ async def test_navigation_group_echo_never_reaches_mcp_or_logs(
             await nav
         assert group not in str(raised.value)
         assert group not in json.dumps(await harness.bridge.call_tool("status", {}, "A"))
+        assert "navigate" in caplog.text  # the call log was listening
         assert group not in caplog.text
     finally:
         await ext.close()
@@ -449,7 +459,7 @@ async def test_release_retry_survives_drop_and_pause_without_blocking_live_calls
         await ext.close()
 
 
-async def test_release_yields_the_last_permit_and_survives_shutdown(
+async def test_release_retry_takes_no_permit_and_survives_shutdown(
     harness: BridgeHarness,
 ) -> None:
     bridge = harness.bridge
@@ -464,21 +474,31 @@ async def test_release_yields_the_last_permit_and_survives_shutdown(
         await ext.handshake()
         retry = await asyncio.wait_for(ext.recv(), 1)
         assert retry.body["name"] == "_release_tabs"
-        assert pool.free == 0
+        assert pool.free == 1  # the last slot stays with the live calls
         live = asyncio.create_task(bridge.call_tool("list_tabs", {}, "live"))
         req = await asyncio.wait_for(ext.recv(), 1)
         assert req.body["name"] == "list_tabs"
         await ext.send("tool_result", {"ok": True, "data": {"tabs": []}}, id=req.id)
         assert await asyncio.wait_for(live, 1) == {"tabs": []}
-        assert pool.free == 1
+        # A call going through does not call the retry off: its answer counts,
+        # and the next release follows on the same connection.
+        await bridge_defer(bridge, 8)
         await ext.send("hello", {})
         assert (await asyncio.wait_for(ext.recv(), 1)).type == "hello_ack"
-        assert (await asyncio.wait_for(ext.recv(), 1)).body == retry.body
+        await ext.send("tool_result", {"ok": True}, id=retry.id)
+        after = await asyncio.wait_for(ext.recv(), 1)
+        assert after.body["args"]["tabs"] == [{"tabId": 8, "epoch": "e8"}]
+        assert len(bridge._pending_releases) == 1
         await asyncio.wait_for(harness.stop(), 1)
         assert pool.free == 1
         assert not bridge._pending
     finally:
         await ext.close()
+
+
+async def bridge_defer(bridge: Bridge, tab: int) -> None:
+    """Queue a release as a failed one is."""
+    bridge._pending_releases[f"g{tab}"] = {"tabs": [{"tabId": tab, "epoch": f"e{tab}"}]}
 
 
 async def test_timed_out_release_keeps_its_group_private(

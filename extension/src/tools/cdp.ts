@@ -1,5 +1,5 @@
 import { getSettings } from '../storage.js';
-import { CALL_BUDGET_MS } from './budget.js';
+import { ATTACH_DEADLINE_MS, CALL_BUDGET_MS, raceDeadline } from './budget.js';
 import {
   clearConsole,
   ensureConsoleCapture,
@@ -291,6 +291,26 @@ export async function attach(tabId: number, dialogVersion = dialogRevocations())
       attached.add(tabId);
     }
   }
+  // The rest is asked of the RENDERER, and Chrome holds all of it while the tab
+  // is on its way to another page. One that starts right here must not hold the
+  // tab's call queue: the tool goes on, and its own gate deals with the page.
+  // The commands already sent take effect whenever the page gets to them.
+  await raceDeadline(
+    configureTab(tabId, dialogVersion, startedAt),
+    ATTACH_DEADLINE_MS,
+    () => new ConfigureTimeout(),
+  ).catch((e: unknown) => {
+    if (!(e instanceof ConfigureTimeout)) throw e;
+  });
+}
+
+class ConfigureTimeout extends Error {}
+
+async function configureTab(
+  tabId: number,
+  dialogVersion: number,
+  startedAt: number,
+): Promise<void> {
   // Read settings once and drive the opt-in, best-effort features below.
   // Capture is gated here so Runtime.enable/Network.enable/Page.enable are
   // NEVER issued on the unconditional attach path — only when the user

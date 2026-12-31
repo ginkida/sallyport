@@ -26,7 +26,7 @@ import {
   parseDialogArgs,
   readDialogs,
 } from './dialog-capture.js';
-import { ensureAllowed } from './gates.js';
+import { awaitSettledTab, ensureAllowed, ensureDocumentAllowed, ensureTimeLeft } from './gates.js';
 import { resolveTab } from './tabs.js';
 import type { Tool } from './types.js';
 
@@ -38,24 +38,29 @@ export const handleDialog: Tool = async (args, ctx) => {
   // origin filter below (matching history_go's single-fetch shape).
   const list = await getAllowlist();
   await ensureAllowed(tab.url, list);
+  await awaitSettledTab(tab, ctx?.startedAt);
   // attach() lazily issues Page.enable when the setting is on, so the first
   // call also starts handling going forward (no retroactive handling of a
   // dialog that is already open).
   await attach(tab.id!, version);
+  // The page may have left meanwhile; the arm below belongs to the one shown now.
+  const url = await ensureDocumentAllowed(tab.id!, ctx?.startedAt);
 
   const settings = await getSettings();
   if (!settings.handleDialogs || settings.paused) {
-    return { tabId: tab.id, url: tab.url, data: { enabled: false, armed: null, recent: [] } };
+    return { tabId: tab.id, url, data: { enabled: false, armed: null, recent: [] } };
   }
 
   if (action !== undefined && version === dialogRevocations()) {
+    // An answer armed for a caller who has gone would surprise the next dialog.
+    ensureTimeLeft(ctx?.startedAt, 'no answer was prepared');
     // Bind the arm to the origin it was just allowlist-checked against
-    // (tab.url, above) — decideDialogResponse refuses to apply it to a
+    // (url, above) — decideDialogResponse refuses to apply it to a
     // dialog from any other origin (invariant #3).
     armDialog(
       tab.id!,
       { accept: action === 'accept', ...(promptText !== undefined ? { promptText } : {}) },
-      originFromStackUrl(tab.url),
+      originFromStackUrl(url),
     );
   }
 
@@ -64,7 +69,7 @@ export const handleDialog: Tool = async (args, ctx) => {
   const recent = allowed.slice(-limit);
   return {
     tabId: tab.id,
-    url: tab.url,
+    url,
     data: {
       enabled: true,
       armed: describeArmed(getArmedDialog(tab.id!)),

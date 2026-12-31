@@ -517,7 +517,7 @@ describe('BridgeConnection — keep-alive', () => {
     await bridge.start();
     const ws = FakeWebSocket.instances[0];
     ws.simulateOpen();
-    await until(() => ws.sent.length === 1);
+    await until(() => bridge.status().state === 'connected');
     ws.sent = [];
     ws.simulateMessage(JSON.stringify(signEnvelope('pong', {})));
     await flush();
@@ -941,6 +941,35 @@ async function openAndHello(
 }
 
 describe('handshake — each side proves itself on THIS connection', () => {
+  it('obeys nothing that was still queued when the handshake timed out', async () => {
+    const ran: string[] = [];
+    const { deps } = makeDeps({
+      handshakeTimeoutMs: 20,
+      reconnectBaseMs: 60_000,
+      runTool: async (name) => {
+        ran.push(name);
+        return {};
+      },
+    });
+    FakeWebSocket.autoHandshake = false;
+    const conn = new BridgeConnection(deps);
+    await conn.start();
+    const ws = FakeWebSocket.instances[0];
+    // As in a browser: close() begins the closing handshake, and until its event
+    // comes this is still the current socket.
+    ws.close = function () {
+      this.readyState = 2;
+    };
+    ws.simulateOpen();
+    await vi.waitFor(() => expect(ws.readyState).toBe(2));
+    ws.simulateMessage(
+      JSON.stringify(signEnvelope('tool_call', { name: 'click', args: {} }, { id: '1' })),
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    expect(ran).toEqual([]);
+    expect(conn.status().state).not.toBe('connected');
+  });
+
   const ack = (body: Record<string, unknown>): string =>
     JSON.stringify(signEnvelope('hello_ack', body));
 
