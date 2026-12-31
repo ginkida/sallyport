@@ -6,6 +6,11 @@ uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.29.1] — 2027-01-01
+
+Fixes from a review of 0.29.0. Same wire protocol as 0.29.0. Coming from 0.28 or
+older, update the daemon and the extension together.
+
 ### Security
 
 - **Clicks are held to the right iframe on scaled pages too.** On a page shown
@@ -46,6 +51,12 @@ uses [Semantic Versioning](https://semver.org/).
   timeout was reported. `fetch_timeout` now says the request may have been sent.
 - `screenshot` no longer switches tabs in your window when you drag the agent's
   tab there just before the picture is taken.
+
+### Known gap
+
+- A page opened by an agent tab that is not the active one in its window is still
+  not tracked, and stays open after the session: Chrome names another tab as its
+  opener. 0.29.0 did the same.
 
 ## [0.29.0] — 2027-01-01
 
@@ -3431,7 +3442,8 @@ client) and Chrome, end-to-end tested on a real page.
   state wasn't exactly `connected`; now visible in any "paired & not paused"
   state, with dynamic helper text.
 
-[Unreleased]: https://github.com/ginkida/sallyport/compare/v0.29.0...HEAD
+[Unreleased]: https://github.com/ginkida/sallyport/compare/v0.29.1...HEAD
+[0.29.1]: https://github.com/ginkida/sallyport/compare/v0.29.0...v0.29.1
 [0.29.0]: https://github.com/ginkida/sallyport/compare/v0.28.0...v0.29.0
 [0.28.0]: https://github.com/ginkida/sallyport/compare/v0.27.0...v0.28.0
 [0.27.0]: https://github.com/ginkida/sallyport/compare/v0.26.1...v0.27.0
