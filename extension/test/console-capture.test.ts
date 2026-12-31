@@ -11,11 +11,17 @@ import {
   type ConsoleEntry,
 } from '../src/tools/console-capture.js';
 
+const origins = new Map([
+  [1, 'https://app.example.com'],
+  [2, 'https://a.example'],
+]);
+
 it('renders CDP values that JSON cannot represent without losing diagnostic text', () => {
   const entry = shapeConsoleEntry(
     'Runtime.consoleAPICalled',
     {
       type: 'error',
+      executionContextId: 1,
       args: [
         { unserializableValue: 'NaN' },
         { unserializableValue: '42n' },
@@ -25,9 +31,10 @@ it('renders CDP values that JSON cannot represent without losing diagnostic text
       ],
     },
     1000,
+    origins,
   );
   expect(entry?.text).toBe('NaN 42n Error: request failed undefined');
-  expect(entry?.origin).toBeNull();
+  expect(entry?.origin).toBe('https://app.example.com');
 });
 
 describe('originFromStackUrl', () => {
@@ -56,9 +63,10 @@ describe('shapeConsoleEntry', () => {
       {
         type: 'error',
         args: [{ value: 'submit failed:' }, { value: 42 }],
-        stackTrace: { callFrames: [{ url: 'https://app.example.com/x.js' }] },
+        executionContextId: 1,
       },
       1000,
+      origins,
     );
     expect(entry).toEqual({
       ts: 1000,
@@ -70,16 +78,29 @@ describe('shapeConsoleEntry', () => {
 
   it('keeps warnings as level=warning and assert as error', () => {
     expect(
-      shapeConsoleEntry('Runtime.consoleAPICalled', { type: 'warning', args: [] }, 1)?.level,
+      shapeConsoleEntry(
+        'Runtime.consoleAPICalled',
+        { type: 'warning', executionContextId: 1 },
+        1,
+        origins,
+      )?.level,
     ).toBe('warning');
     expect(
-      shapeConsoleEntry('Runtime.consoleAPICalled', { type: 'assert', args: [] }, 1)?.level,
+      shapeConsoleEntry(
+        'Runtime.consoleAPICalled',
+        { type: 'assert', executionContextId: 1 },
+        1,
+        origins,
+      )?.level,
     ).toBe('error');
   });
 
   it('drops console.log / info / debug (noise for failure diagnosis)', () => {
-    expect(shapeConsoleEntry('Runtime.consoleAPICalled', { type: 'log', args: [] }, 1)).toBeNull();
-    expect(shapeConsoleEntry('Runtime.consoleAPICalled', { type: 'info', args: [] }, 1)).toBeNull();
+    for (const type of ['log', 'info', 'debug']) {
+      expect(
+        shapeConsoleEntry('Runtime.consoleAPICalled', { type, executionContextId: 1 }, 1, origins),
+      ).toBeNull();
+    }
   });
 
   it('maps an uncaught exception to an error entry with the exception description', () => {
@@ -91,10 +112,11 @@ describe('shapeConsoleEntry', () => {
           exception: {
             description: 'TypeError: x is not a function\n  at f (https://a.example/b.js:1:1)',
           },
-          stackTrace: { callFrames: [{ url: 'https://a.example/b.js' }] },
+          executionContextId: 2,
         },
       },
       2000,
+      origins,
     );
     expect(entry?.level).toBe('error');
     expect(entry?.origin).toBe('https://a.example');
@@ -104,19 +126,29 @@ describe('shapeConsoleEntry', () => {
   it('caps the text at CONSOLE_MAX_TEXT', () => {
     const entry = shapeConsoleEntry(
       'Runtime.consoleAPICalled',
-      { type: 'error', args: [{ value: 'x'.repeat(5000) }] },
+      { type: 'error', executionContextId: 1, args: [{ value: 'x'.repeat(5000) }] },
       1,
+      origins,
     );
     expect(entry?.text.length).toBe(CONSOLE_MAX_TEXT);
   });
 
-  it('records a null origin when the stack has no usable URL', () => {
-    const entry = shapeConsoleEntry('Runtime.consoleAPICalled', { type: 'error', args: [] }, 1);
-    expect(entry?.origin).toBeNull();
+  it('drops entries without a known execution context', () => {
+    expect(shapeConsoleEntry('Runtime.consoleAPICalled', { type: 'error' }, 1, origins)).toBeNull();
+    expect(
+      shapeConsoleEntry(
+        'Runtime.exceptionThrown',
+        { executionContextId: 1, exceptionDetails: {} },
+        1,
+        origins,
+      ),
+    ).toBeNull();
   });
 
   it('ignores unrelated debugger events', () => {
-    expect(shapeConsoleEntry('Network.requestWillBeSent', {}, 1)).toBeNull();
+    expect(
+      shapeConsoleEntry('Network.requestWillBeSent', { executionContextId: 1 }, 1, origins),
+    ).toBeNull();
   });
 });
 
@@ -176,9 +208,10 @@ describe('shapeConsoleEntry — a line that would poison the ring', () => {
       {
         type: 'error',
         args: [{ value: 'cut mid-emoji \uD83D' }],
-        stackTrace: { callFrames: [{ url: 'https://app.example.com/x.js' }] },
+        executionContextId: 1,
       },
       1,
+      origins,
     );
     expect(entry?.text).toBe('cut mid-emoji \uFFFD');
   });

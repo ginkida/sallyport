@@ -20,6 +20,7 @@ import { badgeFromStatus } from './badge.js';
 import { extractHostname } from './format.js';
 import { adoptOpenedTab, dropEpoch, setBrokerMode } from './tools/ownership.js';
 import { loadEpochs, persistEpochs, reconcileWithLiveTabs } from './tools/ownership-store.js';
+import { forgetAgentWindow } from './tools/agent-window.js';
 import { installHumanInterestListeners } from './human-interest.js';
 import { closeAgentTabs, listAgentTabs } from './agent-tabs.js';
 import { detach, releaseKeepAwakeEverywhere, sweepStrandedHygiene } from './tools/cdp.js';
@@ -31,6 +32,7 @@ import {
 } from './disconnect-release.js';
 import { releaseStrandedTabs } from './tools/release.js';
 import { installCaptureSettingsListener } from './tools/capture-settings.js';
+import { setDialogCaptureAllowed } from './tools/dialog-capture.js';
 
 // Capture opt-out must reach idle tabs, not just the next driven one — so the
 // settings listener is wired here, at worker load, alongside the other
@@ -223,6 +225,7 @@ async function bootBridgeOnce(): Promise<void> {
 chrome.tabs.onRemoved.addListener((tabId) => {
   if (dropEpoch(tabId)) void persistEpochs();
 });
+chrome.windows.onRemoved.addListener((windowId) => void forgetAgentWindow(windowId));
 
 // A tab the PAGE opened — a target="_blank" link, a window.open, an OAuth
 // popup. The browser makes it, so it has no epoch of ours, and without this it
@@ -343,6 +346,7 @@ chrome.runtime.onMessage.addListener((msg: PopupMessage, sender, sendResponse) =
           sendResponse({ ok: true });
           break;
         case 'PAUSE':
+          setDialogCaptureAllowed(false); // before pause() waits on storage
           await bridge.pause();
           sendResponse({ ok: true });
           break;

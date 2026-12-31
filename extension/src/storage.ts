@@ -58,7 +58,7 @@ export type Settings = {
    * another session's tab.
    *
    * A NEW key rather than a flipped default on the old
-   * `closeAgentTabsOnDisconnect`: `setSettings` stores the whole object, so
+   * `closeAgentTabsOnDisconnect`: earlier versions stored the whole object, so
    * everyone who ever touched any setting has an explicit `false` there that
    * was never a choice. */
   keepAgentTabsOnDisconnect: boolean;
@@ -166,7 +166,10 @@ export async function setAllowlist(list: AllowEntry[]): Promise<void> {
 
 export async function getSettings(): Promise<Settings> {
   const out = await chrome.storage.local.get(K.settings);
-  const v = out[K.settings] as Partial<Settings> | undefined;
+  return settingsWithDefaults(out[K.settings] as Partial<Settings> | undefined);
+}
+
+function settingsWithDefaults(v: Partial<Settings> | undefined): Settings {
   return {
     serverUrl: v?.serverUrl || DEFAULT_SERVER_URL,
     paused: !!v?.paused,
@@ -179,10 +182,21 @@ export async function getSettings(): Promise<Settings> {
   };
 }
 
+let settingsQueue: Promise<unknown> = Promise.resolve();
+
 export async function setSettings(patch: Partial<Settings>): Promise<Settings> {
-  const cur = await getSettings();
-  const next = { ...cur, ...patch };
-  await chrome.storage.local.set({ [K.settings]: next });
+  // Popup and worker share storage but have separate module state. Hold the
+  // same origin-wide lock from the read through the write in both contexts.
+  const write = async () => {
+    const stored = await chrome.storage.local.get(K.settings);
+    const next = { ...(stored[K.settings] as Partial<Settings>), ...patch };
+    await chrome.storage.local.set({ [K.settings]: next });
+    return settingsWithDefaults(next);
+  };
+  if (globalThis.navigator?.locks) return await navigator.locks.request(K.settings, write);
+  // Single-context test hosts may have no Web Locks API.
+  const next = settingsQueue.then(write, write);
+  settingsQueue = next;
   return next;
 }
 

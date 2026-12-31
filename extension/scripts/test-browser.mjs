@@ -575,6 +575,7 @@ try {
           throw new Error('Capture event did not arrive');
         }
         globalThis.captureTest = {
+          detach,
           async setup(url) {
             await setSettings({ captureConsole: true, captureNetwork: true, keepAwake: false });
             const tab = await chrome.tabs.create({ url, active: true });
@@ -992,8 +993,10 @@ try {
   if (testMcp) {
     // Hand the fixture back before the production worker drives it. The
     // earlier capture test owns a debugger session from its separate page.
+    // Use the module's own detach: a bare chrome.debugger.detach leaves that
+    // page's idle flush armed, and 10 s later it releases the worker's objects.
     await evaluate(`captureTest.off(${tabId})`);
-    await evaluate(`chrome.debugger.detach({tabId:${tabId}})`);
+    await evaluate(`captureTest.detach(${tabId})`);
     const reservation = createTcpServer();
     reservation.listen(0, '127.0.0.1');
     await once(reservation, 'listening');

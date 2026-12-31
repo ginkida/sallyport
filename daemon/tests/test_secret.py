@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import base64
+import errno
 import os
+import secrets
 import stat
+import time
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -35,6 +39,141 @@ def test_load_existing_returns_same_bytes(tmp_path: Path) -> None:
     secret2, created2 = load_or_create(path)
     assert created2 is False
     assert secret1 == secret2
+
+
+@pytest.mark.parametrize("hard_links", [True, False])
+def test_simultaneous_first_starts_share_one_secret(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hard_links: bool
+) -> None:
+    path = tmp_path / "secret"
+    if not hard_links:
+        monkeypatch.delattr(os, "link")
+    other = []
+    generate = secrets.token_bytes
+
+    def interrupted_start(size: int) -> bytes:
+        # Both starts found the path absent. Let the second finish first.
+        monkeypatch.setattr(secrets, "token_bytes", generate)
+        other.append(load_or_create(path))
+        return generate(size)
+
+    monkeypatch.setattr(secrets, "token_bytes", interrupted_start)
+    first = load_or_create(path)
+    stored = base64.b64decode(path.read_bytes(), validate=True)
+    assert other == [(stored, True)]
+    assert first == (stored, False)
+    assert list(tmp_path.iterdir()) == [path]
+
+
+@pytest.mark.parametrize("hard_links", [True, False])
+def test_restrictive_umask_still_leaves_a_readable_secret(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hard_links: bool
+) -> None:
+    if not hard_links:
+        monkeypatch.delattr(os, "link")
+    path = tmp_path / "secret"
+    previous = os.umask(0o777)
+    try:
+        secret, created = load_or_create(path)
+    finally:
+        os.umask(previous)
+    assert created
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert load_or_create(path) == (secret, False)
+
+
+@pytest.mark.parametrize("remaining", [0, 8])
+def test_exclusive_create_cleans_up_a_failed_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, remaining: int
+) -> None:
+    path = tmp_path / "secret"
+    monkeypatch.delattr(os, "link")
+    fdopen = os.fdopen
+
+    def full_disk(fd: int, mode: str) -> MagicMock:
+        out = fdopen(fd, mode)
+
+        def write(data: bytes) -> None:
+            out.write(data[:remaining])
+            out.flush()
+            raise OSError(errno.ENOSPC, "disk full")
+
+        fake = MagicMock()
+        fake.__enter__.return_value.write = write
+        fake.__exit__.side_effect = lambda *_: out.close()
+        return fake
+
+    with monkeypatch.context() as patched:
+        patched.setattr(
+            os, "fdopen", lambda fd, mode: (full_disk if mode == "wb" else fdopen)(fd, mode)
+        )
+        with pytest.raises(OSError, match="disk full"):
+            load_or_create(path)
+    assert not list(tmp_path.iterdir())
+    assert load_or_create(path)[1] is True
+
+
+def test_exclusive_create_keeps_a_complete_secret_when_sync_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Another start may already have read the file and be using that secret.
+    path = tmp_path / "secret"
+    monkeypatch.delattr(os, "link")
+    sync = os.fsync
+    seen = []
+
+    def failed_sync(fd: int) -> None:
+        if path.exists():
+            seen.append(load_or_create(path)[0])
+            raise OSError(errno.EIO, "sync failed")
+        sync(fd)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(os, "fsync", failed_sync)
+        with pytest.raises(OSError, match="sync failed"):
+            load_or_create(path)
+    assert load_or_create(path) == (seen[0], False)
+
+
+def test_empty_file_during_exclusive_create_is_retried(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "secret"
+    path.touch(mode=0o600)
+    monkeypatch.setattr(time, "sleep", lambda delay: path.write_bytes(base64.b64encode(bytes(32))))
+    assert load_or_create(path) == (bytes(32), False)
+
+
+def test_publication_error_cleans_up_without_creating_a_secret(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def failed_link(src: str, dst: Path) -> None:
+        raise OSError(errno.EIO, "I/O error")
+
+    monkeypatch.setattr(os, "link", failed_link)
+    with pytest.raises(OSError, match="I/O error"):
+        load_or_create(tmp_path / "secret")
+    assert not list(tmp_path.iterdir())
+
+
+def test_first_start_rechecks_a_symlink_that_won_the_race(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "secret"
+    target = tmp_path / "other"
+    original = base64.b64encode(bytes(32))
+    target.write_bytes(original)
+    link = os.link
+
+    def raced_link(src: str, dst: Path) -> None:
+        dst.symlink_to(target)
+        link(src, dst)
+
+    monkeypatch.setattr(os, "link", raced_link)
+    with pytest.raises(RuntimeError, match="symlink"):
+        load_or_create(path)
+    assert target.read_bytes() == original
+    assert set(tmp_path.iterdir()) == {path, target}
 
 
 def test_created_file_is_chmod_600(tmp_path: Path) -> None:

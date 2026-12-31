@@ -128,6 +128,7 @@ which sallyport-daemon   # should print a path; if not, add your Python
 The first time something runs it, the daemon will:
 
 - Generate a 32-byte secret in `~/.config/sallyport/secret` (chmod 600).
+  Simultaneous first starts share the same secret.
 - Print the base64 secret to stderr — paste it into the extension popup.
 - Start listening on `127.0.0.1:10086` and speak MCP on stdio.
 
@@ -231,7 +232,9 @@ What you get:
   agent tab you used or have in front of you, keep it.
 - **You can see who did what.** The popup's Audit tab tags every row with the
   session (its folder name by default), and its **Agent tabs** section lists what
-  each session has open, with a one-click sweep.
+  each session has open, with a one-click sweep. Even when labels match or
+  are missing, sessions have separate windows and the tab limit protects
+  other live sessions' tabs.
 - **Agents clean up after themselves.** When a session ends, the tabs it opened
   are closed — except the ones you looked at, which stay yours.
 - **You're logged in.** These are ordinary tabs in your real Chrome profile, so
@@ -301,6 +304,14 @@ In broker mode, target an owned tab with an explicit `tabId`; `navigate`
 without one creates an agent tab. Standalone mode supports an active-tab
 fallback for browser tools, except `close_tab`, which always requires `tabId`.
 There is no implicit "last touched tab" memo.
+
+For `console_tail`, the origin belongs to the page or frame that ran the code.
+The browser supplies it for each execution context. Entries from unknown
+contexts are dropped, including exceptions without a context ID.
+
+Turning off dialog handling or pressing **Pause** stops automatic answers on
+all tabs immediately and clears every armed answer. After re-enabling or
+resuming, handling starts again on the next tool call to each tab.
 
 Console/network capture starts on the next tool call after enabling it.
 Switching either setting off immediately clears that capture's buffers on
@@ -441,6 +452,8 @@ Claude Code, and ask it to do anything web-shaped. Watch the popup's
 | `timestamp skew` | Clocks are >30 s apart. Check NTP. |
 | Daemon warns about **loose permissions** on startup | `chmod 600 ~/.config/sallyport/secret`. |
 | WS frame >16 MiB | The extension is silently dropped with a 1009 close. Lower screenshot quality or take a region screenshot. |
+| `result_too_large` in broker mode | The tool ran, but its result exceeded 16 MiB after the extra JSON escaping in the MCP response. The session stays open. Ask for less data or use `saveAs` for a safe-to-repeat fetch. |
+| `bad_args` from the broker relay | Check for incomplete Unicode characters or reduce the input. The session stays open. For input lines over 32 MiB the relay cannot recover the request ID, so the client may time out. |
 
 ### Rotating the secret
 

@@ -7,54 +7,99 @@ prints the base64 to stderr for the user to paste into the extension popup.
 from __future__ import annotations
 
 import base64
+import errno
 import os
 import secrets
 import stat
+import tempfile
+import time
 from pathlib import Path
 
 SECRET_BYTES = 32
 DEFAULT_PATH = Path.home() / ".config" / "sallyport" / "secret"
 
 
-def load_or_create(path: Path = DEFAULT_PATH) -> tuple[bytes, bool]:
-    """Returns (secret_bytes, created_now)."""
+def _read_secret(path: Path) -> bytes:
     # A symlink at the secret path is never something we created. Reading
     # through it could load an attacker-planted target as the secret, and
     # writing through it (on create) could clobber a file outside our dir.
     # Out of the stated single-user model, but cheap to refuse.
-    if path.is_symlink():
-        raise RuntimeError(f"secret path {path} is a symlink; refusing to use it")
-    if path.exists():
-        data = path.read_bytes().strip()
-        if not data:
+    for attempt in range(11):
+        if path.is_symlink():
+            raise RuntimeError(f"secret path {path} is a symlink; refusing to use it")
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, "rb") as f:
+            data = f.read().strip()
+        if data:
+            break
+        # Only the exclusive-create fallback can expose an empty file
+        # between open and write. A persistently empty file is still invalid.
+        if attempt == 10:
             raise RuntimeError(f"secret file at {path} is empty")
-        try:
-            secret = base64.b64decode(data, validate=True)
-        except Exception as exc:
-            raise RuntimeError(f"secret file at {path} is not valid base64: {exc}") from exc
-        if len(secret) < 16:
-            raise RuntimeError(f"secret file at {path} is too short (< 16 bytes)")
-        return secret, False
+        time.sleep(0.01)
+    try:
+        secret = base64.b64decode(data, validate=True)
+    except Exception as exc:
+        raise RuntimeError(f"secret file at {path} is not valid base64: {exc}") from exc
+    if len(secret) < 16:
+        raise RuntimeError(f"secret file at {path} is too short (< 16 bytes)")
+    return secret
 
-    # Create the parent 0700 so the secret is never briefly exposed via a
-    # group/world-traversable dir. mkdir's mode is masked by umask, so set
-    # a tight umask first, then chmod to be certain.
-    old_umask = os.umask(0o077)
+
+def _publish_secret(path: Path, data: bytes) -> None:
+    """Publish a complete 0600 file without ever replacing another start's."""
+    tmp = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
+        with tmp:
+            if os.name == "posix":
+                os.fchmod(tmp.fileno(), 0o600)  # a restrictive umask may remove owner access
+            tmp.write(data)
+            tmp.flush()
+            os.fsync(tmp.fileno())
         try:
-            path.parent.chmod(0o700)
-        except OSError:
+            os.link(tmp.name, path)
+            return
+        except (AttributeError, NotImplementedError):
             pass
-        secret = secrets.token_bytes(SECRET_BYTES)
-        b64 = base64.b64encode(secret)
-        path.write_bytes(b64)
+        except OSError as exc:
+            if exc.errno not in (errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EPERM):
+                raise
+        # Filesystems without hard links still need create-if-absent.
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        complete = False
+        try:
+            with os.fdopen(fd, "wb") as out:
+                if os.name == "posix":
+                    os.fchmod(fd, 0o600)
+                out.write(data)
+                out.flush()
+                complete = True  # from here another start may already use it
+                os.fsync(fd)
+        except BaseException:
+            if not complete:
+                path.unlink(missing_ok=True)
+            raise
     finally:
-        os.umask(old_umask)
+        os.unlink(tmp.name)
+
+
+def load_or_create(path: Path = DEFAULT_PATH) -> tuple[bytes, bool]:
+    """Returns (secret_bytes, created_now)."""
     try:
-        path.chmod(0o600)
+        return _read_secret(path), False
+    except FileNotFoundError:
+        pass
+
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        path.parent.chmod(0o700)
     except OSError:
         pass
+    secret = secrets.token_bytes(SECRET_BYTES)
+    try:
+        _publish_secret(path, base64.b64encode(secret))
+    except FileExistsError:
+        return _read_secret(path), False
     return secret, True
 
 

@@ -46,12 +46,14 @@ EPOCH_ARG = "expectedEpoch"
 
 # Field injected into EVERY forwarded tool_call carrying the calling session's
 # short human label (see ``broker.py:sanitise_label``). Purely cosmetic: it
-# gives the extension something to write in the audit log and to group agent
-# windows by, so a human watching one browser driven by several sessions can
+# gives the extension something to write in the audit log so a human can
 # tell who did what. It is NOT an identity: it is peer-declared, so it must
 # never reach a gate. Ownership keys on the server-minted ``clientId``, which
 # never leaves the daemon.
 CLIENT_LABEL_ARG = "clientLabel"
+
+# Opaque per-connection grouping key for create-capable calls only.
+CLIENT_GROUP_ARG = "clientGroup"
 
 
 def _is_tab_id(value: Any) -> TypeGuard[int]:

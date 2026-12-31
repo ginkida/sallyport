@@ -5,7 +5,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { setAllowlist } from '../src/storage.js';
+import { setAllowlist, setSettings } from '../src/storage.js';
 import { resetAttachedTabs } from '../src/tools/cdp.js';
 import {
   canMatchWhileLoading,
@@ -18,7 +18,12 @@ import { getRef } from '../src/tools/refs.js';
 import { navigate, reload } from '../src/tools/tabs.js';
 import { clearAllEpochs, getEpoch, mintEpoch, setBrokerMode } from '../src/tools/ownership.js';
 import { resetAgentWindow } from '../src/tools/agent-window.js';
-import { armDialog, clearDialogs, getArmedDialog } from '../src/tools/dialog-capture.js';
+import {
+  armDialog,
+  clearDialogs,
+  ensureDialogCapture,
+  getArmedDialog,
+} from '../src/tools/dialog-capture.js';
 
 const TAB = 7;
 const OLD = 'https://shop.example/old';
@@ -589,7 +594,10 @@ describe('navigate — refs, dialog arm and leave guard on the early path', () =
       at(100, () => void (commit(), parsed('READY')));
       at(9000, complete);
     };
+    await setSettings({ handleDialogs: true });
+    await ensureDialogCapture(TAB);
     armDialog(TAB, { accept: true }, 'https://shop.example');
+    expect(getArmedDialog(TAB)).toEqual({ accept: true });
     const { data } = await go({ text: 'READY' }, { observe: { snapshot: 'compact' } });
     const refs = data.observed!.elements!.map((e) => e.ref);
     expect(refs).toHaveLength(5);

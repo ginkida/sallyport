@@ -65,6 +65,7 @@
  * capture modules use.
  */
 
+import { getSettings } from '../storage.js';
 import { BridgeError } from './errors.js';
 import { wellFormedCut } from './text.js';
 import { originFromStackUrl, pushCapped } from './console-capture.js';
@@ -241,15 +242,69 @@ export function describeArmed(
 // --- chrome-bound state + wiring -------------------------------------------
 
 const buffers = new Map<number, DialogEntry[]>();
-const enabledTabs = new Set<number>();
+const enabledTabs = new Map<number, symbol>();
 const armedByTab = new Map<number, ArmedDialog>();
+// The dialog on screen, per tab. An answer names only the tab, so one decided
+// for a dialog that has gone since would land on the next.
+const openDialogs = new Map<number, symbol>();
+// attach() checks persisted settings. This latch also covers an attach or arm
+// that read the old settings before the popup switched handling off.
+let captureAllowed: boolean | undefined;
+let revocations = 0;
+
+/** Snapshot before any await, including the per-tab queue in runTool. */
+export function dialogRevocations(): number {
+  return revocations;
+}
+
+export function setDialogCaptureAllowed(allowed: boolean): void {
+  if (captureAllowed === allowed) return;
+  captureAllowed = allowed;
+  if (allowed) return;
+  revocations++;
+  armedByTab.clear();
+  const known = new Set(enabledTabs.keys());
+  for (const tabId of known) void releaseDialogCapture(tabId);
+  void releaseSurvivingSessions(known);
+}
+
+/** A debugger session can outlive the worker that enabled Page. Never attach
+ * here: a target held only by DevTools will simply refuse our command. */
+async function releaseSurvivingSessions(known: Set<number>): Promise<void> {
+  try {
+    for (const { attached, tabId } of await chrome.debugger.getTargets()) {
+      if (!attached || typeof tabId !== 'number' || known.has(tabId)) continue;
+      // A new opt-in and attach may have overtaken getTargets.
+      if (!enabledTabs.has(tabId)) void releaseDialogCapture(tabId);
+    }
+  } catch {
+    // Best-effort. The event listener still refuses to answer.
+  }
+}
+
+/** A dialog can wake the worker. Share the startup read with that event,
+ * letting a live settings change win if the read finishes last. */
+let startup: Promise<void> | undefined;
+export function restoreDialogCaptureSetting(): Promise<void> {
+  startup ??= getSettings().then(
+    (settings) => {
+      if (captureAllowed === undefined) {
+        setDialogCaptureAllowed(settings.handleDialogs && !settings.paused);
+      }
+    },
+    () => {
+      startup = undefined;
+    },
+  );
+  return startup;
+}
 
 async function onDebuggerEvent(
-  source: { tabId?: number },
+  source: chrome.debugger.DebuggerSession,
   method: string,
   params?: unknown,
 ): Promise<void> {
-  if (source.tabId === undefined) return;
+  if (source.tabId === undefined || source.sessionId !== undefined) return;
   const tabId = source.tabId;
   if (method === 'Page.frameNavigated') {
     if (isMainFrameNavigation(params as FrameNavigatedParams | undefined)) {
@@ -257,7 +312,20 @@ async function onDebuggerEvent(
     }
     return;
   }
-  if (method !== 'Page.javascriptDialogOpening') return;
+  if (method === 'Page.javascriptDialogClosed') openDialogs.delete(tabId);
+  if (method !== 'Page.javascriptDialogOpening' || captureAllowed === false) return;
+  const dialog = Symbol();
+  openDialogs.set(tabId, dialog);
+  let generation = enabledTabs.get(tabId);
+  if (!generation) {
+    // A Page event on our debugger session proves that Page.enable survived
+    // the restart. After any revocation only a fresh attach can enable it.
+    if (captureAllowed === undefined) await restoreDialogCaptureSetting();
+    if (!captureAllowed || revocations !== 0) return;
+    if (openDialogs.get(tabId) !== dialog) return;
+    generation = enabledTabs.get(tabId) ?? Symbol();
+    enabledTabs.set(tabId, generation);
+  }
   const p = (params ?? {}) as DialogEventParams;
   const oneShot = armedByTab.get(tabId);
   const dialogOrigin = originFromStackUrl(p.url);
@@ -276,6 +344,7 @@ async function onDebuggerEvent(
     // tab gone, or the user beat us to the native dialog — record regardless,
     // the entry documents what we TRIED to answer.
   }
+  if (enabledTabs.get(tabId) !== generation) return;
   const buf = buffers.get(tabId) ?? [];
   pushCapped(buf, shapeDialogEntry(p, response, armed, Date.now()), DIALOG_MAX_ENTRIES);
   buffers.set(tabId, buf);
@@ -301,12 +370,13 @@ if (typeof chrome !== 'undefined' && chrome.debugger?.onEvent) {
  * cdp.ts. Best-effort: a failure drops the flag so a later attach retries and
  * never breaks the tool call. */
 export async function ensureDialogCapture(tabId: number): Promise<void> {
-  if (enabledTabs.has(tabId)) return;
-  enabledTabs.add(tabId);
+  if (captureAllowed === false || enabledTabs.has(tabId)) return;
+  const generation = Symbol();
+  enabledTabs.set(tabId, generation);
   try {
     await chrome.debugger.sendCommand({ tabId }, 'Page.enable');
   } catch {
-    enabledTabs.delete(tabId);
+    if (enabledTabs.get(tabId) === generation) enabledTabs.delete(tabId);
   }
 }
 
@@ -347,6 +417,7 @@ export function clearDialogs(tabId: number): void {
   buffers.delete(tabId);
   enabledTabs.delete(tabId);
   armedByTab.delete(tabId);
+  openDialogs.delete(tabId);
 }
 
 /** Drop ONLY a tab's pending arm (buffer/capture state untouched) — wired
@@ -365,6 +436,7 @@ export function clearArmedDialog(tabId: number): void {
  * one), bound to `origin` — the origin `handle_dialog` allowlist-checked at
  * arm time. Only reachable through the allowlist-gated `handle_dialog` tool. */
 export function armDialog(tabId: number, response: DialogResponse, origin: string | null): void {
+  if (captureAllowed === false || !enabledTabs.has(tabId)) return;
   armedByTab.set(tabId, { response, origin });
 }
 

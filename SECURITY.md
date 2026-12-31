@@ -79,8 +79,8 @@ the "Tools" table for per-tool notes. Quick reference:
 | Closing tabs | Allowlist-gated like other DOM tools, EXCEPT a tab the caller created in broker mode: the daemon has already proved ownership, which is a stronger answer to "may I destroy this tab" (and without it an agent tab that redirected off-allowlist could never be closed by its owner) | `extension/src/tools/tabs.ts:closeTab` |
 | Filesystem (write) | `save_to_file` and `print_to_pdf`'s daemon post-call processor sandbox to `~/Downloads/sallyport/` (shared `_write_sandbox_blob`: filename rules + resolved-path containment re-check) | `daemon/.../local_tools.py:save_to_file`, `POST_CALL_PROCESSORS` |
 | Filesystem (read via Chrome) | `upload` paths must resolve under the same sandbox; symlink-safe | `daemon/.../local_tools.py:validate_upload_paths` + `PRE_CALL_VALIDATORS` |
-| Frame size | 16 MiB cap, 1009 close on overflow | `daemon/.../bridge.py:MAX_FRAME_BYTES` |
-| Secret file | `chmod 600`, perms warned on relax | `daemon/.../secret.py` |
+| Frame size | 16 MiB cap. WebSocket overflow closes with 1009. A message too large to send on the broker socket fails that request only | `daemon/.../bridge.py:MAX_FRAME_BYTES`, `framing.py`, `broker.py` |
+| Secret file | Exclusive publication on first start, `chmod 600`, warning for loose permissions | `daemon/.../secret.py` |
 | Concurrent calls | One serial lane per client + a FIFO permit pool capping calls in flight; the lane spans the ownership check-then-act, the permit only the WS round-trip. The extension chains per TAB. Sessions run concurrently; a session's own calls stay serial | `daemon/.../scheduling.py`, `bridge.py`, `extension/src/tools.ts` |
 | Multiple WS clients | Slot claimed only after verified signed hello; second authenticated client rejected with 1008 | `daemon/.../bridge.py:_handle_client` |
 | Unauthenticated slot-squatting / probing | Hello-before-slot + 10 s hello deadline + browser-page Origins refused | `daemon/.../bridge.py:_handle_client` |
@@ -88,7 +88,7 @@ the "Tools" table for per-tool notes. Quick reference:
 | MCP-client auth (broker mode) | Signed `hello` before any disclosure/action; server-minted connection-bound `clientId`; per-connection nonce cache | `daemon/.../broker.py:authenticate_connection` |
 | Broker socket exposure | `0600` AF_UNIX socket beside the secret (same uid gate); authenticated-client cap (16), with half-open handshakes bounded separately so a never-hello peer can't consume an earned slot | `daemon/.../broker.py:start_broker_server` |
 | Broker socket ownership | `flock` held for the process lifetime claims the path before binding — `asyncio.start_unix_server` unlinks a LIVE socket there, so the lock, not the file, is the exclusion. Shutdown unlinks only the inode it bound | `daemon/.../broker.py:acquire_broker_lock`, `unlink_socket_if_ours` |
-| Session label (broker mode) | Peer-declared, sanitised (charset + 24 chars), used only for audit display and window grouping — never for a gate. Ownership keys on the server-minted `clientId`, which never leaves the daemon | `daemon/.../broker.py:sanitise_label` |
+| Session label (broker mode) | Peer-declared, sanitised (charset + 24 chars), used only for display. A separate random connection key groups tabs for eviction and window placement | `daemon/.../broker.py:sanitise_label`, `bridge.py`, `extension/src/tools/ownership.ts` |
 
 ## Broker mode
 
@@ -109,6 +109,15 @@ disclosed and learns nothing — not even whether an extension is attached
 (**invariant #14, MCP-client auth earned-not-grabbed**). The `clientId` that
 scopes ownership is **server-minted, connection-bound, and ephemeral**: a peer
 cannot forge another's id because it cannot inject into another's socket.
+
+The relay checks the size of the final signed frame, including the escaping
+of an MCP text block. A result that exceeds the limit gets a JSON-RPC
+`result_too_large` error. The action may already have taken place. A request
+that cannot be signed or framed gets `bad_args` before dispatch. Both errors
+echo the request ID and keep the connection open. The shim reads up to 32 MiB
+per input line so it can recover the ID even when a request exceeds the 16 MiB
+frame cap. Longer lines are discarded through the newline with a parse error
+and null ID. A client waiting for a matching ID can time out in that case.
 
 **One browser is now shared by mutually-distrusting drivers.** Each session must
 be confined to the tabs it created, and the human's tabs must stay invisible and
@@ -155,9 +164,9 @@ same release runs extension-side for every agent tab when the extension
 reconnects to a DIFFERENT daemon process (the `boot` id in `hello_ack` changed):
 the previous daemon's ownership registry died with it, so no session can name
 those tabs again. That switch is browser-global — the extension is identity-blind, so it cannot
-distinguish an ephemeral agent from an interactive one — and a close requires the
-daemon's recorded ownership epoch to match the extension's, so a recycled tab id
-cannot destroy a live tab belonging to a different session.
+distinguish an ephemeral agent from an interactive one. A stale release for a
+recycled tab ID cannot close, detach, unmute or mark the new owner's tab as
+orphaned.
 
 **Honest framing — what broker mode is and isn't.** It is a **software partition**
 of one shared browser profile, bounded by the allowlist + ownership + secret-gated
@@ -590,10 +599,16 @@ secret and its own browser.
 
 A connecting session names itself in its `hello` (its working-directory name by
 default). The broker sanitises it — charset-folded, 24 chars — and forwards it
-to the extension for audit rows and window grouping. It is **display metadata
+to the extension for audit rows and the popup's tab list. It is **display metadata
 only**: any same-uid process that can pair could claim any label, so it must
 never reach a gate, and it doesn't. Ownership keys on the server-minted
 `clientId`, which never leaves the daemon.
+
+For window placement and the tab limit, the daemon supplies a separate random
+`clientGroup` on each connection's navigation calls. It stays with the tab
+across worker restarts and passes to tabs adopted from that opener. The tab
+limit can retire orphans and at most one live tab in the caller's group.
+Live tabs without a group and tabs the person engaged with are ineligible.
 
 ## Adding a new tool safely
 
@@ -641,6 +656,9 @@ For *security-relevant* additions, also check:
    captured item with its producing origin so reads can be filtered to the
    allowlist (fail-closed on an unknown origin — a tab can navigate
    cross-origin while buffering, so the read-time tab URL alone isn't enough).
+   For console messages and exceptions, resolve the execution context ID
+   against Chrome's `Runtime.executionContextCreated` events for that tab.
+   Stack URLs can be chosen by the page. Drop events without a known context.
    If it captures response **bodies** (`network_tail`), that is a read
    amplification: restrict to textual data content-types, cap each body, and
    never capture request/response headers (no `Authorization`/`Cookie`
@@ -667,8 +685,9 @@ For *security-relevant* additions, also check:
    fires the instant the new document commits, before that page's scripts can
    run. And because acting (unlike passive observation) means the human may
    want their control back, the setting's OFF path must actively revoke the
-   underlying CDP enable (`Page.disable`, not just stop future recording) —
-   see `cdp.ts`'s `releaseKeepAwake`/`releaseDialogCapture` for the shape, and
+   underlying CDP enable (`Page.disable`). On opt-out or Pause, stop answering
+   and clear pending answers synchronously, then revoke handling on attached
+   targets, including those that outlived the worker. See `dialog-capture.ts` and
    make that revoke UNCONDITIONAL (never gated on in-memory bookkeeping an
    MV3 service-worker restart can wipe while the debugger session itself
    survives). If enabling this CAPTURE from a tool that didn't need CDP

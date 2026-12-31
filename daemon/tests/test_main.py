@@ -781,6 +781,38 @@ async def test_broker_subcommand_serves_mcp_over_socket(
     assert not sock.exists()
 
 
+async def test_shim_oversize_request_reaches_its_sdk_caller(short_secret: Path) -> None:
+    """An error without the request id leaves ClientSession waiting forever."""
+    import sys
+
+    from mcp.client.session import ClientSession
+    from mcp.client.stdio import StdioServerParameters, stdio_client
+    from mcp.shared.exceptions import McpError
+
+    from sallyport_daemon.bridge import Bridge
+    from sallyport_daemon.broker import broker_socket_path, start_broker_server
+    from sallyport_daemon.framing import MAX_FRAME_BYTES
+
+    port = _free_port()
+    sock = broker_socket_path(port, short_secret.parent)
+    bridge = Bridge(secret=SECRET, host="127.0.0.1", port=port, broker_mode=True)
+    args = ["--no-broker", "--secret-file", str(short_secret), "--port", str(port)]
+    shim = StdioServerParameters(
+        command=sys.executable,
+        args=["-m", "sallyport_daemon", *args],
+        env={"PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")},
+    )
+    async with await start_broker_server(bridge, SECRET, sock), stdio_client(shim) as streams:
+        async with ClientSession(*streams) as session:
+            await asyncio.wait_for(session.initialize(), timeout=10)
+            call = session.call_tool("find", {"name": "x" * (MAX_FRAME_BYTES + 512)})
+            with pytest.raises(McpError, match="bad_args") as err:
+                await asyncio.wait_for(call, timeout=5)
+            assert err.value.error.code == -32602
+            result = await asyncio.wait_for(session.call_tool("status", {}), timeout=5)
+            assert not result.isError
+
+
 async def test_default_mode_attaches_to_running_broker_as_shim(
     capsys: pytest.CaptureFixture[str], short_secret: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

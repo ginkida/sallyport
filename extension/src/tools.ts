@@ -9,6 +9,7 @@ import { appendAudit, getSettings, redactAuditArgs, type AuditEntry } from './st
 import { BridgeError } from './tools/errors.js';
 import {
   beginAction,
+  CLIENT_GROUP_ARG,
   CLIENT_LABEL_ARG,
   confirmEpoch,
   EXPECTED_EPOCH_ARG,
@@ -17,11 +18,13 @@ import {
   takeAdoptedTabs,
   touchTab,
 } from './tools/ownership.js';
+import { persistEpochs } from './tools/ownership-store.js';
 import { releaseTabs } from './tools/release.js';
 import { loadRefMarks, persistRefMarks } from './tools/ref-store.js';
 import { evaluate } from './tools/evaluate.js';
 import { consoleTail } from './tools/console.js';
 import { handleDialog } from './tools/dialog.js';
+import { dialogRevocations } from './tools/dialog-capture.js';
 import { click, fill, readText } from './tools/dom.js';
 import { fetchInPage } from './tools/fetch.js';
 import { find } from './tools/find.js';
@@ -105,6 +108,7 @@ const internalTools: Record<string, Tool> = {
 
 export async function runTool(name: string, args: Record<string, unknown>): Promise<unknown> {
   const startedAt = Date.now();
+  const dialogVersion = name === 'handle_dialog' ? dialogRevocations() : undefined;
   const settings = await getSettings();
   if (settings.paused) {
     throw new BridgeError('paused', 'Sallyport is paused — resume from the popup');
@@ -121,6 +125,8 @@ export async function runTool(name: string, args: Record<string, unknown>): Prom
   const expectedEpoch = args[EXPECTED_EPOCH_ARG];
   const rawLabel = args[CLIENT_LABEL_ARG];
   const client = typeof rawLabel === 'string' && rawLabel ? rawLabel : undefined;
+  const rawGroup = args[CLIENT_GROUP_ARG];
+  const group = typeof rawGroup === 'string' && rawGroup ? rawGroup : undefined;
   const callArgs = stripBrokerArgs(args);
 
   const audit: AuditEntry = {
@@ -136,19 +142,23 @@ export async function runTool(name: string, args: Record<string, unknown>): Prom
   if (client !== undefined) audit.client = client;
   const actsOn =
     typeof callArgs.tabId === 'number' && !READ_ONLY.has(name) ? callArgs.tabId : undefined;
-  if (typeof callArgs.tabId === 'number') {
-    audit.tabId = callArgs.tabId;
-    // Keep the reaper's LRU honest: a call that names a tab counts as using it
-    // even if the call goes on to fail, and a tool that only READS (snapshot,
-    // read_text) is as much "in use" as one that acts. No-op off broker mode,
-    // where nothing is owned. Again in the `finally`.
-    touchTab(callArgs.tabId);
-  }
+  if (typeof callArgs.tabId === 'number') audit.tabId = callArgs.tabId;
+  let used: number | undefined;
+  let orderChanged = false;
   if (actsOn !== undefined) beginAction(actsOn);
 
   try {
     if (expectedEpoch !== undefined && typeof callArgs.tabId === 'number') {
       confirmEpoch(callArgs.tabId, expectedEpoch);
+    }
+    if (typeof callArgs.tabId === 'number') {
+      // Keep the reaper's LRU honest: a call that names a tab counts as using it
+      // even if the call goes on to fail, and a tool that only READS (snapshot,
+      // read_text) is as much "in use" as one that acts. No-op off broker mode,
+      // where nothing is owned. Only after the epoch check: a refused call used
+      // nothing. Again in the `finally`.
+      used = callArgs.tabId;
+      orderChanged = touchTab(used);
     }
     // `@eN` counters resume from the marks a previous worker persisted, so a
     // worker restart cannot re-issue an id an agent still holds (#7). Memoised
@@ -156,15 +166,15 @@ export async function runTool(name: string, args: Record<string, unknown>): Prom
     await loadRefMarks();
     const result = await onTab(
       typeof callArgs.tabId === 'number' ? callArgs.tabId : undefined,
-      () => tool(callArgs, { client, startedAt }),
+      () => tool(callArgs, { client, group, startedAt, dialogVersion }),
     );
     audit.ok = true;
     if (result.tabId !== undefined) {
       audit.tabId = result.tabId;
       // A create-own navigate has no tabId in its args — this is the only place
       // the new tab's id is known, and a just-created tab must not read as the
-      // least-recently-used one.
-      touchTab(result.tabId);
+      // least-recently-used one. The `finally` touches it.
+      used = result.tabId;
     }
     // Did the page open a tab while this call ran? Reported CENTRALLY rather
     // than per tool: a click is the usual cause, but a keypress, a select or a
@@ -224,6 +234,7 @@ export async function runTool(name: string, args: Record<string, unknown>): Prom
     throw e;
   } finally {
     if (actsOn !== undefined) endAction(actsOn);
-    if (typeof callArgs.tabId === 'number') touchTab(callArgs.tabId);
+    if (used !== undefined && touchTab(used)) orderChanged = true;
+    if (orderChanged) await persistEpochs();
   }
 }

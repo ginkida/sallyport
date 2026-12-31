@@ -31,10 +31,13 @@ export const EXPECTED_EPOCH_ARG = 'expectedEpoch';
 /** Field the daemon injects carrying the calling session's cosmetic label (its
  * working-directory name, sanitised broker-side). Must match the daemon's
  * ownership.CLIENT_LABEL_ARG byte-for-byte. It is peer-declared and therefore
- * NEVER an identity: it only tags audit rows and groups the session's tabs into
- * their own window. Ownership keys on the server-minted clientId, which never
+ * NEVER an identity: it only labels audit rows and tabs in the popup.
+ * Ownership keys on the server-minted clientId, which never
  * leaves the daemon. */
 export const CLIENT_LABEL_ARG = 'clientLabel';
+
+/** Opaque per-connection key minted by the broker for tab grouping. */
+export const CLIENT_GROUP_ARG = 'clientGroup';
 
 let brokerMode = false;
 
@@ -57,10 +60,10 @@ export function isBrokerMode(): boolean {
 export type TabRecord = {
   /** Create-time epoch — the ownership token invariant #13 rests on. */
   epoch: string;
-  /** Cosmetic session label of the client that created the tab, for grouping.
-   * Peer-declared, never an identity (see `CLIENT_LABEL_ARG`) — the reaper only
-   * uses it to avoid evicting a DIFFERENT live session's tabs. */
+  /** Cosmetic session label for display only. */
   session?: string;
+  /** Missing on older records. A live tab without a group cannot be reaped. */
+  group?: string;
   /** When a tool last drove this tab (ms). The reaper's LRU key. */
   lastUsed: number;
   /** The HUMAN engaged with this tab — activated it in a focused window, or
@@ -77,22 +80,22 @@ export type TabRecord = {
 // tabId -> record. Every key is an AGENT-created tab; a tab the human
 // opened never appears here — which is exactly what owner-scopes `list_tabs`.
 const epochByTab = new Map<number, TabRecord>();
+let newest: TabRecord | undefined;
 
 /** Mint and store a fresh epoch for a just-created tab. The epoch is an opaque
  * unguessable token; what matters is that re-creating (or recycling) an id
- * yields a different epoch, so a stale daemon reference can be detected.
- *
- * `session` is the creating client's cosmetic label, remembered so the reaper
- * can tell "this session's own older tab" from "another live session's tab". */
-export function mintEpoch(tabId: number, session?: string): string {
+ * yields a different epoch, so a stale daemon reference can be detected. */
+export function mintEpoch(tabId: number, session?: string, group?: string): string {
   const epoch = crypto.randomUUID();
   epochByTab.set(tabId, {
     epoch,
     ...(session ? { session } : {}),
-    lastUsed: Date.now(),
+    ...(group ? { group } : {}),
+    lastUsed: 0,
     human: false,
     orphaned: false,
   });
+  touchTab(tabId);
   return epoch;
 }
 
@@ -100,12 +103,15 @@ export function getEpoch(tabId: number): string | undefined {
   return epochByTab.get(tabId)?.epoch;
 }
 
-/** Note that a tool just drove this tab (the reaper's LRU key). Silently
- * ignores a tab we don't own — every tool call goes through here, and in
- * standalone the map is always empty. */
-export function touchTab(tabId: number, now: number = Date.now()): void {
+/** Return whether the LRU order changed. Repeated calls on one tab need
+ * no further storage writes. Break same-millisecond ties in call order. */
+export function touchTab(tabId: number, now?: number): boolean {
   const rec = epochByTab.get(tabId);
-  if (rec) rec.lastUsed = now;
+  if (!rec) return false;
+  const changed = newest !== rec;
+  rec.lastUsed = now ?? Math.max(Date.now(), (newest?.lastUsed ?? 0) + (changed ? 1 : 0));
+  newest = rec;
+  return changed;
 }
 
 /** Mark a tab as one the HUMAN engaged with — it is never auto-closed again.
@@ -217,14 +223,7 @@ export function adoptOpenedTab(
   if (url !== '' && !/^(https?|about|blob|data|file):/i.test(url)) return false;
   const acted = lastAction.get(openerTabId) ?? -Infinity;
   if (!actionsUnderWay.has(openerTabId) && now - acted > OPENED_BY_CALL_MS) return false;
-  const epoch = crypto.randomUUID();
-  epochByTab.set(tabId, {
-    epoch,
-    ...(opener.session ? { session: opener.session } : {}),
-    lastUsed: Date.now(),
-    human: false,
-    orphaned: false,
-  });
+  const epoch = mintEpoch(tabId, opener.session, opener.group);
   const pending = adoptedByOpener.get(openerTabId) ?? [];
   if (pending.length < MAX_PENDING_ADOPTIONS) pending.push({ tabId, epoch });
   adoptedByOpener.set(openerTabId, pending);
@@ -281,15 +280,17 @@ export function assertBringToFrontAllowed(bringToFront: boolean): void {
   }
 }
 
-/** Strip the broker-internal fields (epoch, session label) from a tool_call's
+/** Strip the broker-internal fields (epoch, label, group) from a tool_call's
  * args, so neither the tool body nor the audit's `args` sees them as ordinary
  * arguments. Returns a copy; the original is untouched. No-op (returns the same
- * object) when neither field is present. */
+ * object) when none are present. */
 export function stripBrokerArgs(args: Record<string, unknown>): Record<string, unknown> {
-  if (!(EXPECTED_EPOCH_ARG in args) && !(CLIENT_LABEL_ARG in args)) return args;
+  if (!(EXPECTED_EPOCH_ARG in args) && !(CLIENT_LABEL_ARG in args) && !(CLIENT_GROUP_ARG in args))
+    return args;
   const rest = { ...args };
   delete rest[EXPECTED_EPOCH_ARG];
   delete rest[CLIENT_LABEL_ARG];
+  delete rest[CLIENT_GROUP_ARG];
   return rest;
 }
 
@@ -340,11 +341,11 @@ export function serializeEpochs(): Record<string, TabRecord> {
  * the previous build survives the extension reload that installs this one (the
  * storage outlives the service worker, not just the worker's memory). Reading
  * it as garbage would silently un-own every live agent tab — every subsequent
- * call on them would answer `tab_gone`. The missing bookkeeping defaults to
- * "never driven, never looked at", which only makes such a tab an earlier
- * eviction candidate — advisory, exactly as the record documents. */
+ * call on them would answer `tab_gone`. Without a group they remain ineligible
+ * for eviction until orphaned. */
 export function hydrateEpochs(stored: unknown): void {
   epochByTab.clear();
+  newest = undefined;
   if (stored === null || typeof stored !== 'object') return;
   for (const [key, val] of Object.entries(stored as Record<string, unknown>)) {
     const tabId = Number(key);
@@ -359,11 +360,15 @@ export function hydrateEpochs(stored: unknown): void {
     epochByTab.set(tabId, {
       epoch: rec.epoch,
       ...(typeof rec.session === 'string' && rec.session ? { session: rec.session } : {}),
+      ...(typeof rec.group === 'string' && rec.group ? { group: rec.group } : {}),
       lastUsed:
         typeof rec.lastUsed === 'number' && Number.isFinite(rec.lastUsed) ? rec.lastUsed : 0,
       human: rec.human === true,
       orphaned: rec.orphaned === true,
     });
+  }
+  for (const rec of epochByTab.values()) {
+    if (!newest || rec.lastUsed >= newest.lastUsed) newest = rec;
   }
 }
 
@@ -391,7 +396,7 @@ export function hydrateEpochs(stored: unknown): void {
  * a documented, recoverable error whose recovery hint is "open a fresh tab".
  *
  * Pure, so the policy is unit-tested rather than inferred from chrome calls. */
-export function planEviction(tabs: AgentTabInfo[], cap: number, session?: string): number[] {
+export function planEviction(tabs: AgentTabInfo[], cap: number, group?: string): number[] {
   if (!Number.isFinite(cap) || cap <= 0) return [];
   // +1: we are about to add one, and the point is to land AT the cap.
   const excess = tabs.length + 1 - cap;
@@ -399,7 +404,7 @@ export function planEviction(tabs: AgentTabInfo[], cap: number, session?: string
   const byAge = (a: AgentTabInfo, b: AgentTabInfo) => a.lastUsed - b.lastUsed || a.tabId - b.tabId;
   const spare = tabs.filter((t) => !t.human);
   const orphans = spare.filter((t) => t.orphaned).sort(byAge);
-  const own = spare.filter((t) => !t.orphaned && (t.session ?? '') === (session ?? '')).sort(byAge);
+  const own = group ? spare.filter((t) => !t.orphaned && t.group === group).sort(byAge) : [];
   // At most ONE tab that is still in play, per create. The cap is global but a
   // session only controls its own tabs, so with several agents running the
   // excess can be far larger than anything this caller caused — and taking
@@ -415,6 +420,7 @@ export function planEviction(tabs: AgentTabInfo[], cap: number, session?: string
 /** Reset all ownership state (test hook; also the clean-slate on unpair). */
 export function clearAllEpochs(): void {
   epochByTab.clear();
+  newest = undefined;
   adoptedByOpener.clear();
   actionsUnderWay.clear();
   lastAction.clear();

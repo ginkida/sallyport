@@ -12,6 +12,13 @@ the other, and says so in the popup and in `doctor`.
 
 ### Security
 
+- `console_tail` checks the origin of the browser execution context that
+  logged each message or exception. A script URL can no longer give a page
+  or frame another site's origin. Entries without a known context are dropped.
+- Turning off **auto-handle JS dialogs** or pressing **Pause** stops automatic
+  answers and clears pending answers on all tabs, including idle tabs.
+- Sessions with the same or missing label now get separate windows. Opening
+  a tab at the limit can no longer close another live session's tab.
 - **A recorded handshake can no longer be replayed.** A local process listening
   on the daemon's port while the daemon was down could keep the extension's
   signed `hello` and present it to the daemon once it was back. Now the daemon
@@ -42,6 +49,14 @@ the other, and says so in the popup and in `doctor`.
 
 ### Fixed
 
+- A result that exceeds the broker's 16 MiB frame limit after JSON escaping
+  returns `result_too_large`. An argument the broker cannot encode, such as
+  half an emoji, returns `bad_args`. Both errors leave the session usable.
+- Two simultaneous first starts now use the same pairing secret.
+- `console_tail` no longer returns messages from before capture was turned on,
+  and no longer repeats old ones when Chrome restarts the extension's worker.
+- After such a restart the tab limit still closes the least recently used tab.
+- Two settings changed at the same moment are both kept.
 - A call whose time ran out while the page was busy no longer acts afterwards,
   when its caller has already been told that it failed.
 - `send_keys` says how many keys were sent when it stops part-way, and

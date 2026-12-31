@@ -277,6 +277,38 @@ async def test_tool_call_roundtrip(harness: BridgeHarness) -> None:
         await ext.close()
 
 
+@pytest.mark.parametrize("label", ["project", None])
+async def test_navigation_group_is_per_connection(
+    harness: BridgeHarness, label: str | None
+) -> None:
+    ext = await FakeExtension.connect(harness.url)
+
+    async def navigate(client: str) -> str:
+        args = {"url": "https://x", "clientGroup": "peer-choice"}
+        task = asyncio.create_task(harness.bridge.call_tool("navigate", args, client, label))
+        req = await ext.recv()
+        await ext.send("tool_result", {"ok": True, "data": {}}, id=req.id)
+        assert await task == {}
+        forwarded = req.body["args"]
+        assert forwarded.get("clientLabel") == label
+        assert client not in json.dumps(req.body)
+        group = forwarded["clientGroup"]
+        assert isinstance(group, str)
+        assert group
+        assert group != "peer-choice"
+        return group
+
+    try:
+        await ext.handshake()
+        group = await navigate("first-id")
+        assert await navigate("first-id") == group
+        assert await navigate("second-id") != group
+        harness.bridge.release_client("first-id")
+        assert await navigate("first-id") != group
+    finally:
+        await ext.close()
+
+
 async def test_tool_call_error_propagates(harness: BridgeHarness) -> None:
     ext = await FakeExtension.connect(harness.url)
     try:

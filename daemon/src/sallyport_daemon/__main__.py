@@ -35,6 +35,7 @@ from typing import Any
 from .bridge import Bridge, ExtensionNotConnected, ToolError
 from .broker import (
     MAX_BROKER_CLIENTS,
+    SHIM_LINE_LIMIT,
     BrokerError,
     BrokerState,
     acquire_broker_lock,
@@ -52,7 +53,6 @@ from .broker import (
     start_broker_server,
     unlink_socket_if_ours,
 )
-from .framing import MAX_FRAME_BYTES
 from .mcp_server import TOOLS, run_stdio
 from .pidfile import (
     pidfile_path,
@@ -106,7 +106,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         default=None,
         help=(
             "Cosmetic name for this session in the extension's audit log and agent "
-            "window (default: the current directory's name). Not a credential."
+            "tab list (default: the current directory's name). Not a credential."
         ),
     )
 
@@ -1139,8 +1139,8 @@ def auto_broker_enabled(args: argparse.Namespace) -> bool:
 
 def session_label(args: argparse.Namespace) -> str | None:
     """This session's cosmetic name: --session-label, else the working
-    directory's name. Shown in the extension's audit log and used to group the
-    session's tabs into their own window. Never a credential."""
+    directory's name. Shown in the extension's audit log and agent tab list.
+    Never a credential."""
     explicit = getattr(args, "session_label", None)
     if explicit is not None:
         return sanitise_label(explicit)
@@ -1309,12 +1309,7 @@ async def _open_stdio_streams() -> tuple[asyncio.StreamReader, asyncio.StreamWri
     binary buffers (``.buffer``) so byte framing stays exact and no text codec
     sits in the path."""
     loop = asyncio.get_running_loop()
-    # Match the frame cap (invariant #6), NOT asyncio's 64 KiB default: a single
-    # MCP request line can legitimately exceed 64 KiB (a large `evaluate` script,
-    # a long `fill`/`send_keys` value). With the default, readline() raises
-    # LimitOverrunError mid-relay and the shim would die silently; standalone
-    # (the SDK's own stdio reader) has no such cap, so this keeps broker at parity.
-    reader = asyncio.StreamReader(limit=MAX_FRAME_BYTES)
+    reader = asyncio.StreamReader(limit=SHIM_LINE_LIMIT)
     await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin.buffer)
     transport, protocol = await loop.connect_write_pipe(
         asyncio.streams.FlowControlMixin, sys.stdout.buffer

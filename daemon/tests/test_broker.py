@@ -18,6 +18,7 @@ from mcp.shared.message import SessionMessage
 from mcp.types import JSONRPCMessage
 
 from sallyport_daemon.broker import (
+    SHIM_LINE_LIMIT,
     BrokerError,
     _claim_socket_path,
     _dump_json,
@@ -31,7 +32,7 @@ from sallyport_daemon.broker import (
     run_shim,
     start_broker_server,
 )
-from sallyport_daemon.framing import FramingError, read_frame, write_frame
+from sallyport_daemon.framing import MAX_FRAME_BYTES, FramingError, read_frame, write_frame
 from sallyport_daemon.protocol import Envelope, ProtocolError, Signer
 
 SECRET = bytes(range(32))
@@ -72,15 +73,17 @@ async def _status_text_over(
     return text
 
 
-async def _stream_pair() -> tuple[
+async def _stream_pair(
+    *, limit: int = 65536
+) -> tuple[
     tuple[asyncio.StreamReader, asyncio.StreamWriter],
     tuple[asyncio.StreamReader, asyncio.StreamWriter],
 ]:
     """A connected AF_UNIX socketpair, each end wrapped as asyncio streams.
     Returns (server_side, client_side)."""
     s1, s2 = socket.socketpair()
-    server = await asyncio.open_connection(sock=s1)
-    client = await asyncio.open_connection(sock=s2)
+    server = await asyncio.open_connection(sock=s1, limit=limit)
+    client = await asyncio.open_connection(sock=s2, limit=limit)
     return server, client
 
 
@@ -247,6 +250,23 @@ async def test_mcp_streams_outbound_message_becomes_signed_frame() -> None:
         assert env.body == msg.model_dump(by_alias=True, exclude_none=True, mode="json")
         await write_stream.aclose()
         cw.close()
+    await _drain_close(sw, cw)
+
+
+@pytest.mark.asyncio
+async def test_mcp_streams_write_error_closes_connection(monkeypatch: pytest.MonkeyPatch) -> None:
+    (sr, sw), (cr, cw) = await _stream_pair()
+
+    def broken_write(data: bytes) -> None:
+        raise BrokenPipeError
+
+    monkeypatch.setattr(sw, "write", broken_write)
+    msg = JSONRPCMessage.model_validate({"jsonrpc": "2.0", "id": 2, "result": {}})
+    async with mcp_socket_streams(sr, sw, Signer(SECRET)) as (read_stream, write_stream):
+        await write_stream.send(SessionMessage(msg))
+        assert await asyncio.wait_for(cr.read(1), timeout=2) == b""
+        with pytest.raises(anyio.EndOfStream):
+            await asyncio.wait_for(read_stream.receive(), timeout=2)
     await _drain_close(sw, cw)
 
 
@@ -668,6 +688,104 @@ async def test_shim_relays_both_directions() -> None:
         with contextlib.suppress(asyncio.CancelledError, Exception):
             await shim_task
         await _drain_close(shim_cc_w, shim_sk_w, cc_w, brk_w)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad", ["result", "surrogate", "frame", "line"])
+async def test_shim_bad_message_only_fails_its_call(bad: str) -> None:
+    """Real stdio relay, framed socket and MCP server. Only the browser is fake."""
+    from sallyport_daemon.bridge import Bridge
+    from sallyport_daemon.broker import serve_connection
+
+    class Browser(Bridge):
+        async def _call_tool_locked(
+            self, name: str, args: dict[str, Any], client_id: str | None = None
+        ) -> Any:
+            if name == "navigate":
+                return {"tabId": 5, "epoch": "e"}
+            if name == "fetch_in_page":
+                char = '"' if args["url"].endswith("quotes") else "a"
+                return {"data": char * 5_900_000}
+            if name == "_release_tabs":
+                return {}
+            return {"text": args["name"]}
+
+    bridge = Browser(secret=SECRET, host="127.0.0.1", port=10086, broker_mode=True)
+    (sr, sw), (br, bw) = await _stream_pair()
+    (stdin, stdout), (reader, writer) = await _stream_pair(limit=SHIM_LINE_LIMIT)
+    server = asyncio.create_task(serve_connection(sr, sw, bridge, Signer(SECRET)))
+    shim = asyncio.create_task(run_shim(stdin, stdout, br, bw, Signer(SECRET)))
+
+    async def request(req_id: int | str, method: str, **params: Any) -> dict[str, Any]:
+        body = {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}
+        writer.write(json.dumps(body).encode() + b"\n")
+        await writer.drain()
+        return json.loads(await asyncio.wait_for(reader.readline(), timeout=5))
+
+    try:
+        init = await request(
+            1,
+            "initialize",
+            protocolVersion="2024-11-05",
+            capabilities={},
+            clientInfo={"name": "test", "version": "1"},
+        )
+        assert "result" in init
+        writer.write(b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
+        opened = await request(2, "tools/call", name="navigate", arguments={"url": "https://x"})
+        assert json.loads(opened["result"]["content"][0]["text"])["tabId"] == 5
+        if bad == "result":
+            # Both fit the extension leg. Only the second outgrows the socket
+            # when the MCP text block escapes the JSON all over again.
+            plain = await request(
+                3,
+                "tools/call",
+                name="fetch_in_page",
+                arguments={"url": "https://x/plain", "tabId": 5},
+            )
+            assert json.loads(plain["result"]["content"][0]["text"])["data"] == "a" * 5_900_000
+            reply = await request(
+                "big",
+                "tools/call",
+                name="fetch_in_page",
+                arguments={"url": "https://x/quotes", "tabId": 5},
+            )
+            assert reply["id"] == "big"
+            assert "result_too_large" in reply["error"]["message"]
+        else:
+            if bad == "surrogate":
+                # A notification has no reply, even when it cannot be signed.
+                writer.write(b'{"jsonrpc":"2.0","method":"note","params":{"x":"\\ud83d"}}\n')
+                text = "cut \ud83d"
+            else:
+                # One fits stdin but not the signed envelope, one spans reads.
+                text = "a" * (MAX_FRAME_BYTES - 150 if bad == "frame" else SHIM_LINE_LIMIT + 512)
+            reply = await request(
+                0, "tools/call", name="find", arguments={"tabId": 5, "name": text}
+            )
+            assert reply["id"] == (None if bad == "line" else 0)
+            assert "bad_args" in reply["error"]["message"]
+            if bad == "frame":
+                # The cap is on the signed frame. Escapes on stdin do not count.
+                raw = b'{"jsonrpc":"2.0","id":3,"method":"ping","params":{"x":"%s"}}\n'
+                writer.write(raw % (b"\\u00e9" * (MAX_FRAME_BYTES // 6 + 1)))
+                pong = json.loads(await asyncio.wait_for(reader.readline(), timeout=5))
+                assert pong["id"] == 3
+                assert "result" in pong
+        # Same session, still owns the tab. A complete emoji and >64 KiB work.
+        value = "😀" + "x" * 70_000
+        next_call = await request(
+            4, "tools/call", name="find", arguments={"tabId": 5, "name": value}
+        )
+        assert next_call["id"] == 4
+        assert json.loads(next_call["result"]["content"][0]["text"])["text"] == value
+        writer.close()
+        assert await asyncio.wait_for(shim, timeout=5) == "client"
+    finally:
+        await _drain_close(writer, stdout, bw)
+        shim.cancel()
+        await asyncio.gather(shim, return_exceptions=True)
+        await asyncio.wait_for(server, timeout=5)
 
 
 @pytest.mark.asyncio

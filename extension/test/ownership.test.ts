@@ -146,6 +146,7 @@ describe('stripBrokerArgs', () => {
     const out = stripBrokerArgs(args);
     expect(out).toEqual({ tabId: 5, selector: '#x' });
     expect(EXPECTED_EPOCH_ARG in args).toBe(true); // original untouched
+    expect(stripBrokerArgs({ clientGroup: 'g', url: 'x' })).toEqual({ url: 'x' });
   });
 
   it('returns args unchanged when no epoch field is present', () => {
@@ -284,7 +285,7 @@ describe('serialize / hydrate (chrome.storage.session round-trip)', () => {
 describe('planEviction (the tab reaper policy)', () => {
   const tab = (
     tabId: number,
-    over: Partial<{ session: string; lastUsed: number; human: boolean; orphaned: boolean }> = {},
+    over: Partial<{ group: string; lastUsed: number; human: boolean; orphaned: boolean }> = {},
   ) => ({
     tabId,
     epoch: `e${tabId}`,
@@ -295,20 +296,20 @@ describe('planEviction (the tab reaper policy)', () => {
   });
 
   it('does nothing while there is room for one more', () => {
-    const tabs = [tab(1), tab(2)];
-    expect(planEviction(tabs, 3)).toEqual([]);
+    const tabs = [tab(1, { group: 'mine' }), tab(2)];
+    expect(planEviction(tabs, 3, 'mine')).toEqual([]);
   });
 
   it('frees exactly one slot when the create would cross the cap', () => {
-    const tabs = [tab(1, { lastUsed: 10 }), tab(2, { lastUsed: 20 }), tab(3, { lastUsed: 30 })];
+    const tabs = [1, 2, 3].map((id) => tab(id, { group: 'mine', lastUsed: id * 10 }));
     // 3 tabs + the one about to be created = 4 > cap 3, so one must go: the
     // least recently used. Never more than the excess.
-    expect(planEviction(tabs, 3)).toEqual([1]);
+    expect(planEviction(tabs, 3, 'mine')).toEqual([1]);
   });
 
   it("takes orphans before the creating session's own tabs", () => {
     const tabs = [
-      tab(1, { session: 'mine', lastUsed: 1 }), // ours, oldest of all
+      tab(1, { group: 'mine', lastUsed: 1 }), // ours, oldest of all
       tab(2, { orphaned: true, lastUsed: 99 }), // an orphan, freshly used
     ];
     // A finished session's tab can never be named again by anyone; our own
@@ -319,8 +320,8 @@ describe('planEviction (the tab reaper policy)', () => {
   it('never evicts a tab the human engaged with, at any pressure', () => {
     const tabs = [
       tab(1, { orphaned: true, human: true, lastUsed: 1 }),
-      tab(2, { session: 'mine', human: true, lastUsed: 2 }),
-      tab(3, { session: 'mine', lastUsed: 3 }),
+      tab(2, { group: 'mine', human: true, lastUsed: 2 }),
+      tab(3, { group: 'mine', lastUsed: 3 }),
     ];
     // Excess is 2 (3 tabs + 1 vs cap 2) but only one tab is eligible, and the
     // plan stops there rather than reaching for a human's tab.
@@ -328,20 +329,19 @@ describe('planEviction (the tab reaper policy)', () => {
   });
 
   it("never evicts another LIVE session's tabs", () => {
-    const tabs = [
-      tab(1, { session: 'other', lastUsed: 1 }),
-      tab(2, { session: 'mine', lastUsed: 9 }),
-    ];
+    const tabs = [tab(1, { group: 'other', lastUsed: 1 }), tab(2, { group: 'mine', lastUsed: 9 })];
     // 'other' is mid-task somewhere; taking its tab would break it. Ours goes
     // instead even though it is the more recently used of the two.
     expect(planEviction(tabs, 2, 'mine')).toEqual([2]);
     // ...and with nothing of ours to give, nobody is evicted at all.
-    expect(planEviction([tab(1, { session: 'other' })], 1, 'mine')).toEqual([]);
+    expect(planEviction([tab(1, { group: 'other' })], 1, 'mine')).toEqual([]);
   });
 
-  it('treats an unlabelled session and the unlabelled slot as the same caller', () => {
-    const tabs = [tab(1, { lastUsed: 5 })];
-    expect(planEviction(tabs, 1, undefined)).toEqual([1]);
+  it('without a group only orphans can go, even if the label matches', () => {
+    const tabs = [tab(1), { ...tab(2), session: 'same' }, tab(3, { orphaned: true })];
+    expect(planEviction(tabs, 1, undefined)).toEqual([3]);
+    expect(planEviction(tabs, 1, '')).toEqual([3]);
+    expect(planEviction(tabs, 1, 'same')).toEqual([3]);
   });
 
   it('retires at most one still-in-play tab per create', () => {
@@ -350,8 +350,8 @@ describe('planEviction (the tab reaper policy)', () => {
     // this caller caused, and taking all of it would make a session that opens
     // one more page destroy its whole working set.
     const tabs = [
-      ...[1, 2, 3, 4, 5].map((id) => tab(id, { session: 'mine', lastUsed: id })),
-      ...[6, 7, 8, 9, 10].map((id) => tab(id, { session: 'other', lastUsed: id })),
+      ...[1, 2, 3, 4, 5].map((id) => tab(id, { group: 'mine', lastUsed: id })),
+      ...[6, 7, 8, 9, 10].map((id) => tab(id, { group: 'other', lastUsed: id })),
     ];
     expect(planEviction(tabs, 4, 'mine')).toEqual([1]);
   });
@@ -362,13 +362,13 @@ describe('planEviction (the tab reaper policy)', () => {
     // may want the rest.
     const tabs = [
       ...[1, 2, 3, 4].map((id) => tab(id, { orphaned: true, lastUsed: id })),
-      tab(5, { session: 'mine', lastUsed: 99 }),
+      tab(5, { group: 'mine', lastUsed: 99 }),
     ];
     expect(planEviction(tabs, 3, 'mine')).toEqual([1, 2, 3]);
   });
 
   it('is disabled by a zero, negative or unusable cap', () => {
-    const tabs = [tab(1), tab(2), tab(3)];
+    const tabs = [tab(1, { group: 'mine' }), tab(2), tab(3, { orphaned: true })];
     expect(planEviction(tabs, 0, 'mine')).toEqual([]);
     expect(planEviction(tabs, -5, 'mine')).toEqual([]);
     expect(planEviction(tabs, Number.NaN, 'mine')).toEqual([]);
@@ -409,13 +409,14 @@ describe('adopting a tab the PAGE opened', () => {
     // so it has no epoch — and everything downstream then treated it as a
     // stranger (owner-scoped list_tabs hid it, the popup sweep missed it, the
     // reaper never counted it) while the agent could not name it at all.
-    mintEpoch(5, 'writer');
+    mintEpoch(5, 'writer', 'a');
     beginAction(5);
     expect(adoptOpenedTab(6, 5)).toBe(true);
     expect(getEpoch(6)).toEqual(expect.any(String));
     expect(getEpoch(6)).not.toBe(getEpoch(5)); // its own epoch, not the opener's
     expect(agentTabInfo().find((t) => t.tabId === 6)).toMatchObject({
       session: 'writer',
+      group: 'a',
       human: false,
       orphaned: false,
     });

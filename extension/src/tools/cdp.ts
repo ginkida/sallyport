@@ -6,7 +6,12 @@ import {
   isConsoleCaptureActive,
   releaseConsoleCapture,
 } from './console-capture.js';
-import { clearDialogs, ensureDialogCapture, releaseDialogCapture } from './dialog-capture.js';
+import {
+  clearDialogs,
+  dialogRevocations,
+  ensureDialogCapture,
+  releaseDialogCapture,
+} from './dialog-capture.js';
 import { BridgeError } from './errors.js';
 import { clearNetwork, ensureNetworkCapture, releaseNetworkCapture } from './network-capture.js';
 import { clearRefsForTab, resetRefsForTab } from './refs.js';
@@ -266,7 +271,8 @@ if (typeof chrome !== 'undefined' && chrome.debugger?.onDetach) {
   });
 }
 
-export async function attach(tabId: number): Promise<void> {
+export async function attach(tabId: number, dialogVersion = dialogRevocations()): Promise<void> {
+  const startedAt = Date.now();
   if (!attached.has(tabId)) {
     try {
       await chrome.debugger.attach({ tabId }, '1.3');
@@ -278,6 +284,10 @@ export async function attach(tabId: number): Promise<void> {
       // proceed. Everything else is a real failure: surface it with a stable,
       // classified code instead of the opaque chrome string.
       if (!msg.includes('already attached')) throw classifyAttachError(msg);
+      // A surviving Runtime.enable does not re-emit executionContextCreated
+      // on a second enable. Reset it once so this worker can learn the origins
+      // of contexts that already exist, even without another navigation.
+      if (!attached.has(tabId)) void releaseConsoleCapture(tabId);
       attached.add(tabId);
     }
   }
@@ -309,14 +319,15 @@ export async function attach(tabId: number): Promise<void> {
   // still gets Network.disable / the 'console' release + Runtime.disable. Not
   // awaited: nothing here depends on the answer, and those commands are
   // renderer-answered, so a wedged page must not hold up the tool call.
-  if (settings.captureConsole) await ensureConsoleCapture(tabId);
+  if (settings.captureConsole) await ensureConsoleCapture(tabId, startedAt);
   else void releaseConsoleCapture(tabId);
   if (settings.captureNetwork) await ensureNetworkCapture(tabId);
   else void releaseNetworkCapture(tabId);
   // Dialog handling ACTS on the page (unlike console/network, which only
   // observe), so unlike those two, turning it off must actively stop it —
   // same off-path shape as keep-awake's releaseKeepAwake below.
-  if (settings.handleDialogs) {
+  if (dialogVersion !== dialogRevocations()) return;
+  if (settings.handleDialogs && !settings.paused) {
     await ensureDialogCapture(tabId);
   } else {
     await releaseDialogCapture(tabId);

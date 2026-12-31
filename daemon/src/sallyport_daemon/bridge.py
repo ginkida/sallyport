@@ -14,7 +14,7 @@ import json
 import logging
 import secrets as _secrets
 import time
-from collections import deque
+from collections import defaultdict, deque
 from pathlib import Path
 from typing import Any
 
@@ -182,6 +182,9 @@ class Bridge:
         from .ownership import OwnershipRegistry
 
         self._ownership = OwnershipRegistry()
+        # A separate random key for the extension's tab reaper. One per
+        # connection, even when labels coincide. The client id stays here.
+        self._tab_groups: dict[str, str] = defaultdict(lambda: _secrets.token_hex(16))
 
     @property
     def connected(self) -> bool:
@@ -551,8 +554,7 @@ class Bridge:
         # server-minted) and is the scope tab-ownership, scheduling lanes and
         # diagnostics hang on. In single-client/standalone mode it is None and
         # changes nothing. `client_label` is the cosmetic, peer-declared session
-        # name forwarded to the extension for the audit log and agent-window
-        # grouping — never a gate input (see ownership.CLIENT_LABEL_ARG).
+        # name forwarded to the extension for display only.
         # Built-ins answer BEFORE the call lock on purpose: `status` exists
         # so a loop iteration can fail fast / report progress even while a
         # slow tool call (e.g. a 30 s embedded wait) holds the lock. It is also
@@ -572,6 +574,7 @@ class Bridge:
         # ToolError from this module).
         from .local_tools import LOCAL_TOOLS, POST_CALL_PROCESSORS, PRE_CALL_VALIDATORS
         from .ownership import (
+            CLIENT_GROUP_ARG,
             CLIENT_LABEL_ARG,
             CREATE_CAPABLE,
             ensure_owns,
@@ -611,10 +614,12 @@ class Bridge:
                     # (client_id=None). May raise tab_required/tab_not_owned, and
                     # injects the expected epoch for the extension to confirm.
                     args = ensure_owns(self._ownership, client_id, name, args)
+                    if client_id is not None and name in CREATE_CAPABLE:
+                        # Overwrite any caller value, including on a newTab
+                        # navigate that also names an existing tab.
+                        args = {**args, CLIENT_GROUP_ARG: self._tab_groups[client_id]}
                     if client_label:
-                        # Cosmetic session name for the extension's audit log and
-                        # agent-window grouping. Stripped extension-side before
-                        # the tool body runs, exactly like the epoch.
+                        # Cosmetic session name for the extension's audit log.
                         args = {**args, CLIENT_LABEL_ARG: client_label}
                     # Hold a browser permit only across the WS round-trip, not
                     # across the ownership bookkeeping or the post-processor
@@ -715,6 +720,7 @@ class Bridge:
         if client_id is None:
             return {}
         owned = self._ownership.release_client(client_id)
+        self._tab_groups.pop(client_id, None)
         released = {tab_id: tab.epoch for tab_id, tab in owned.items()}
         self._lanes.drop(client_id)
         self._last_calls.pop(client_id, None)

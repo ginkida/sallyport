@@ -203,16 +203,16 @@ export type CloseOutcome = 'quiet' | 'removed' | 'kept';
  * `kept` under `quietOnly`). */
 export async function closeAgentTab(
   tabId: number,
-  opts: { quietOnly?: boolean; targets?: PageTargets } = {},
+  opts: { quietOnly?: boolean; targets?: PageTargets; unless?: () => boolean } = {},
 ): Promise<CloseOutcome> {
   if (
     mayCloseQuietly(tabId) &&
     !(await inFrontOfHuman(tabId)) &&
-    (await tryQuietClose(tabId, opts.targets))
+    (await tryQuietClose(tabId, opts.targets, opts.unless))
   ) {
     return 'quiet';
   }
-  if (opts.quietOnly) return 'kept';
+  if (opts.quietOnly || opts.unless?.()) return 'kept';
   await chrome.tabs.remove(tabId);
   return 'removed';
 }
@@ -231,9 +231,13 @@ export async function closeAgentTab(
  * A `Target.closeTarget` that succeeds, or dies with "Detached while handling
  * command" (the session ends with the target), waits for `tabs.onRemoved`; any
  * other rejection is a refusal and falls back immediately. */
-async function tryQuietClose(tabId: number, targets?: PageTargets): Promise<boolean> {
+async function tryQuietClose(
+  tabId: number,
+  targets?: PageTargets,
+  unless?: () => boolean,
+): Promise<boolean> {
   const targetId = targets?.get(tabId) ?? (await pageTargets()).get(tabId);
-  if (targetId === undefined) return false;
+  if (targetId === undefined || unless?.()) return false;
   let attachedHere = false;
   if (!isAttached(tabId)) {
     try {
@@ -248,6 +252,7 @@ async function tryQuietClose(tabId: number, targets?: PageTargets): Promise<bool
     // Asked again at the last moment: every step up to here awaited the
     // browser, and the human may have clicked into the tab meanwhile. From
     // here to the command there is no await left.
+    if (unless?.()) return false;
     if (!mayCloseQuietly(tabId)) throw new Error('engaged meanwhile');
     watch = watchRemoval(tabId);
     let accepted: boolean;
@@ -266,7 +271,7 @@ async function tryQuietClose(tabId: number, targets?: PageTargets): Promise<bool
   } finally {
     watch?.stop();
   }
-  if (attachedHere) {
+  if (attachedHere && !unless?.()) {
     // Leave no debugger session (and no debugging bar) behind on a tab that
     // stays open, and no `attached` entry in cdp.ts for a session that is gone.
     await chrome.debugger.detach({ tabId }).catch(() => undefined);

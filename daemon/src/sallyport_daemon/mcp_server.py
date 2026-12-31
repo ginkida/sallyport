@@ -422,10 +422,9 @@ TOOLS: list[Tool] = [
         description=(
             "Read a tab's recent console errors, warnings and uncaught exceptions (e.g. a click "
             "whose handler threw). Returns {enabled, entries:[{ts, level, text, origin}], "
-            "truncated?}, oldest first. enabled=false means the user has not turned console "
-            "capture on in the extension popup, NOT that there were no errors. Capture starts at "
-            "the first tool call on the tab, without history. Only allowlisted origins are "
-            "reported."
+            "truncated?}, oldest first. enabled=false means capture is off in the popup. "
+            "Capture starts at the first tool call on the tab, without history. Only known, "
+            "allowlisted execution context origins are reported."
         ),
         inputSchema={
             "type": "object",
@@ -474,8 +473,9 @@ TOOLS: list[Tool] = [
             "the page and are invisible to other tools. Dialogs are answered automatically as "
             "they open: alert OK, all others cancel. To accept one, ARM the answer BEFORE the "
             "action that opens it: action:'accept' (promptText for a prompt), then e.g. click "
-            "Delete. An arm serves the next dialog of this page's origin once and is dropped when "
-            "the tab navigates. Without action it reports {enabled, armed, recent:[{ts, type, "
+            "Delete. The arm applies once to this origin's next dialog. Navigation, Pause or "
+            "switching handling off clears it. With no action, returns "
+            "{enabled, armed, recent:[{ts, type, "
             "message, origin, response, armed}]}, oldest first. enabled=false: the user has not "
             "turned on 'auto-handle JS dialogs' in the extension popup, so a dialog freezes the "
             "page until they click it. One already open when handling started is not answered."

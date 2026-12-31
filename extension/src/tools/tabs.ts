@@ -51,10 +51,10 @@ import type { Tool, ToolContext, ToolResult } from './types.js';
  * Broker mode reaps first (`maxAgentTabs`): this is the ONE path that grows the
  * agent-tab population, so it is where the bound belongs. Standalone creates no
  * owned tabs at all, so there is nothing there to reap. */
-async function openTab(url: string, session?: string): Promise<chrome.tabs.Tab> {
+async function openTab(url: string, group?: string): Promise<chrome.tabs.Tab> {
   if (!isBrokerMode()) return chrome.tabs.create({ url, active: true });
-  await reapAgentTabs(session);
-  return createAgentTab(url, session);
+  await reapAgentTabs(group);
+  return createAgentTab(url, group);
 }
 
 /** `attach()`, but a failure (most commonly `attach_debugger_conflict` — the
@@ -294,7 +294,7 @@ async function navigateTab(
   const earlySpec = canMatchWhileLoading(waitSpec) ? waitSpec : null;
   let leaving: string | null = null;
   if (createOwn) {
-    tab = await openTab(url, ctx?.client);
+    tab = await openTab(url, ctx?.group);
     created = true;
     // Attach right away so any capture opted into (console/network/dialog)
     // is live for the page's OWN load, not just from the next tool call —
@@ -312,7 +312,7 @@ async function navigateTab(
     if (current.startsWith('chrome://') || current.startsWith('edge://')) {
       // Browser-internal page: can't navigate it in place, and there is no
       // user content to lose — open the target in a fresh tab instead.
-      tab = await openTab(url, ctx?.client);
+      tab = await openTab(url, ctx?.group);
       created = true;
       await bestEffortAttach(tab.id!, ctx?.startedAt);
     } else {
@@ -362,7 +362,7 @@ async function navigateTab(
   // its own agent, whom the `timeout` hint then told to retry (another tab).
   let epoch: string | undefined;
   if (isBrokerMode()) {
-    epoch = created ? mintEpoch(tab.id!, ctx?.client) : getEpoch(tab.id!);
+    epoch = created ? mintEpoch(tab.id!, ctx?.client, ctx?.group) : getEpoch(tab.id!);
     if (created) {
       onCreated(tab.id!);
       await persistEpochs();

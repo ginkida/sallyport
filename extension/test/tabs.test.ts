@@ -9,7 +9,7 @@
  * records which mutation (update vs create) it performed.
  */
 
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   closeTab,
   isBlankTarget,
@@ -20,10 +20,13 @@ import {
   resolveTab,
   waitForLoad,
 } from '../src/tools/tabs.js';
-import { setAllowlist, setSettings } from '../src/storage.js';
+import { getAudit, setAllowlist, setSettings } from '../src/storage.js';
+import { runTool } from '../src/tools.js';
+import { loadEpochs } from '../src/tools/ownership-store.js';
 import {
   adoptOpenedTab,
   agentTabIds,
+  agentTabInfo,
   clearAllEpochs,
   getEpoch,
   markHumanTab,
@@ -31,6 +34,8 @@ import {
   setBrokerMode,
 } from '../src/tools/ownership.js';
 import {
+  agentWindowIds,
+  forgetAgentWindow,
   graceRemainingMs,
   resetAgentWindow,
   shouldRestoreFocus,
@@ -780,9 +785,9 @@ describe('navigate — broker-mode create-own + epoch (invariant #13)', () => {
     resetAgentWindow();
     await setAllowlist([{ pattern: 'allowed.example', allowEvaluate: false, addedAt: 0 }]);
     setBrokerMode(true);
-    await navigate({ url: ALLOW }, { client: 'alpha' });
-    await navigate({ url: ALLOW }, { client: 'beta' });
-    await navigate({ url: ALLOW }, { client: 'alpha' });
+    await navigate({ url: ALLOW }, { client: 'alpha', group: 'a' });
+    await navigate({ url: ALLOW }, { client: 'beta', group: 'b' });
+    await navigate({ url: ALLOW }, { client: 'alpha', group: 'a' });
     // Two windows for two sessions; alpha's second tab reuses alpha's window.
     expect(calls.windowsCreate).toHaveLength(2);
     expect(calls.tabCreate).toHaveLength(1);
@@ -791,6 +796,19 @@ describe('navigate — broker-mode create-own + epoch (invariant #13)', () => {
     // autoplaying from a window nobody is looking at is hard to track down.
     expect(calls.muted.length).toBeGreaterThanOrEqual(3);
     expect(calls.muted.every((m) => m.muted)).toBe(true);
+  });
+
+  it('drops only the closed window from the persisted connection groups', async () => {
+    installChromeMock({});
+    resetAgentWindow();
+    await setAllowlist([{ pattern: 'allowed.example', allowEvaluate: false, addedAt: 0 }]);
+    setBrokerMode(true);
+    await navigate({ url: ALLOW }, { group: 'first' });
+    await navigate({ url: ALLOW }, { group: 'second' });
+    expect(await agentWindowIds()).toEqual(new Set([5000, 5001]));
+    await forgetAgentWindow(5000);
+    resetAgentWindow();
+    expect(await agentWindowIds()).toEqual(new Set([5001]));
   });
 
   it('reuses the agent window (non-active tab) for a second create-own', async () => {
@@ -1083,11 +1101,11 @@ describe('navigate — the tab reaper (maxAgentTabs)', () => {
     const calls = await primed({}, 2);
     setBrokerMode(true);
 
-    await navigate({ url: ALLOW }, { client: 'alpha' }); // 999
-    await navigate({ url: ALLOW }, { client: 'alpha' }); // 1000
+    await navigate({ url: ALLOW }, { client: 'alpha', group: 'a' }); // 999
+    await navigate({ url: ALLOW }, { client: 'alpha', group: 'a' }); // 1000
     expect(calls.removed).toEqual([]); // still room
     expect(calls.closedQuietly).toEqual([]);
-    await navigate({ url: ALLOW }, { client: 'alpha' }); // 1001, and 999 must go
+    await navigate({ url: ALLOW }, { client: 'alpha', group: 'a' }); // 1001, and 999 must go
 
     // Closed QUIETLY: an evicted page with a beforeunload handler would
     // otherwise raise its agent window over the human's work to ask.
@@ -1096,11 +1114,31 @@ describe('navigate — the tab reaper (maxAgentTabs)', () => {
     expect(agentTabIds()).toEqual(new Set([1000, 1001]));
   });
 
+  it('a refused call or the tab a new one was opened from never counts as used last', async () => {
+    await primed({}, 5);
+    setBrokerMode(true);
+    const newest = () => agentTabInfo().sort((a, b) => b.lastUsed - a.lastUsed)[0].tabId;
+    await runTool('navigate', { url: ALLOW, clientGroup: 'a' }); // 999
+    await runTool('navigate', { url: ALLOW, clientGroup: 'a' }); // 1000
+    await expect(
+      runTool('read_text', { tabId: 999, expectedEpoch: 'stale' }),
+    ).rejects.toMatchObject({ code: 'tab_gone' });
+    expect(newest()).toBe(1000);
+    await runTool('navigate', {
+      url: ALLOW,
+      tabId: 999,
+      newTab: true,
+      expectedEpoch: getEpoch(999),
+      clientGroup: 'a',
+    }); // 1001
+    expect(newest()).toBe(1001);
+  });
+
   it('never falls back to a prompt-raising tabs.remove: a tab that cannot go quietly is kept', async () => {
     const calls = await primed({}, 2);
     setBrokerMode(true);
-    await navigate({ url: ALLOW }, { client: 'alpha' }); // 999
-    await navigate({ url: ALLOW }, { client: 'alpha' }); // 1000
+    await navigate({ url: ALLOW }, { client: 'alpha', group: 'a' }); // 999
+    await navigate({ url: ALLOW }, { client: 'alpha', group: 'a' }); // 1000
     // No quiet route any more (DevTools now holds the tab, say).
     const dbg = (
       globalThis as unknown as {
@@ -1112,7 +1150,7 @@ describe('navigate — the tab reaper (maxAgentTabs)', () => {
       method === 'Target.closeTarget'
         ? Promise.reject(new Error('Debugger is not attached to the tab'))
         : real(target, method, params);
-    await navigate({ url: ALLOW }, { client: 'alpha' }); // 1001: 999 should go, cannot
+    await navigate({ url: ALLOW }, { client: 'alpha', group: 'a' }); // 1001: 999 should go, cannot
     expect(calls.removed).toEqual([]);
     expect(calls.closedQuietly).toEqual([]);
     expect(agentTabIds()).toEqual(new Set([999, 1000, 1001])); // kept, still sweepable
@@ -1122,8 +1160,8 @@ describe('navigate — the tab reaper (maxAgentTabs)', () => {
     const calls = await primed({}, 1);
     setBrokerMode(true);
 
-    await navigate({ url: ALLOW }, { client: 'beta' }); // beta is mid-task
-    await navigate({ url: ALLOW }, { client: 'alpha' }); // alpha needs room
+    await navigate({ url: ALLOW }, { client: 'beta', group: 'b' }); // beta is mid-task
+    await navigate({ url: ALLOW }, { client: 'alpha', group: 'a' }); // alpha needs room
 
     // Breaking another agent mid-task is worse than one tab over the cap.
     expect(calls.removed).toEqual([]);
@@ -1131,10 +1169,72 @@ describe('navigate — the tab reaper (maxAgentTabs)', () => {
     expect(agentTabIds().size).toBe(2);
   });
 
+  it.each(['project', undefined])(
+    'isolates live connections with the same label (%s)',
+    async (label) => {
+      const calls = await primed({}, 1);
+      setBrokerMode(true);
+      const open = (clientGroup: string) =>
+        runTool('navigate', { url: ALLOW, clientLabel: label, clientGroup });
+      await open('first');
+      const epoch = getEpoch(999);
+      await open('second');
+      expect(calls.closedQuietly).toEqual([]);
+      expect(calls.windowsCreate).toHaveLength(2);
+      clearAllEpochs();
+      await loadEpochs(); // rehydrate as a fresh worker would
+      setBrokerMode(true);
+      await open('second');
+      expect(calls.closedQuietly).toEqual([1000]);
+      expect(getEpoch(999)).toBe(epoch);
+      const audit = await getAudit();
+      expect(audit).toHaveLength(3);
+      for (const row of audit) {
+        expect(row.client).toBe(label);
+        expect(row.args).toEqual({ url: ALLOW });
+      }
+    },
+  );
+
+  it('keeps the most recently read tab after a worker restart', async () => {
+    const calls = await primed({}, 2);
+    setBrokerMode(true);
+    const open = () => runTool('navigate', { url: ALLOW, clientGroup: 'one' });
+    await open(); // 999
+    await open(); // 1000
+    const writes = vi.spyOn(chrome.storage.session, 'set');
+    const read = () => runTool('console_tail', { tabId: 999, expectedEpoch: getEpoch(999) });
+    await read();
+    await read();
+    expect(writes.mock.calls.filter(([patch]) => 'sallyport_epochs' in patch)).toHaveLength(1);
+    clearAllEpochs();
+    await loadEpochs();
+    setBrokerMode(true);
+    await open();
+    expect(calls.closedQuietly).toEqual([1000]);
+    expect(agentTabIds()).toEqual(new Set([999, 1001]));
+  });
+
+  it('keeps a tab whose id changed hands while looking up close targets', async () => {
+    const calls = await primed({}, 1);
+    setBrokerMode(true);
+    await navigate({ url: ALLOW }, { group: 'first' });
+    const getTargets = chrome.debugger.getTargets;
+    let replacement: string | undefined;
+    chrome.debugger.getTargets = () => {
+      replacement = mintEpoch(999, 'project', 'second');
+      return getTargets();
+    };
+    await navigate({ url: ALLOW }, { group: 'first' });
+    expect(replacement).toBeDefined();
+    expect(calls.closedQuietly).toEqual([]);
+    expect(getEpoch(999)).toBe(replacement);
+  });
+
   it('is off entirely at cap 0, and in standalone', async () => {
     const calls = await primed({}, 0);
     setBrokerMode(true);
-    for (let i = 0; i < 3; i++) await navigate({ url: ALLOW }, { client: 'alpha' });
+    for (let i = 0; i < 3; i++) await navigate({ url: ALLOW }, { client: 'alpha', group: 'a' });
     expect(calls.removed).toEqual([]);
     expect(calls.closedQuietly).toEqual([]);
 
@@ -1436,9 +1536,9 @@ describe('agent window — focus restore never activates a Chrome that was in th
       }
       return realGet(id);
     };
-    const a = navigate({ url: ALLOW }, { client: 'alpha' });
+    const a = navigate({ url: ALLOW }, { client: 'alpha', group: 'a' });
     await new Promise((r) => setTimeout(r, 20));
-    const b = navigate({ url: ALLOW }, { client: 'beta' });
+    const b = navigate({ url: ALLOW }, { client: 'beta', group: 'b' });
     await Promise.all([a, b]);
     expect(calls.windowsCreate).toHaveLength(2);
     expect(calls.windowsFocus).toEqual([
